@@ -1,0 +1,49 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+
+# Секреты и переменные окружения
+.env
+.env.*
+!.env.example
+*.key
+hf_token*
+
+# Тяжёлые файлы ML, датасеты и веса моделей
+*.pt
+*.pth
+*.safetensors
+*.onnx
+*.ckpt
+*.bin
+*.h5
+*.parquet
+datasets/
+outputs/
+recordings/
+checkpoints/
+runs/
+.cache/
+lerobot/
+
+# Видеозаписи
+*.mp4
+*.avi
+*.mkv
+*.mov
+
+# Frontend / Node (для папки ui/)
+node_modules/
+dist/
+build/
+
+# Системный мусор и IDE
+.DS_Store
+Thumbs.db
+.idea/
+*.log
