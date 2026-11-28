@@ -1,0 +1,1698 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SO-ARM101 · Трекер экспериментов (ML Logger)</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #131a26;
+      --surface-2: #1a2434;
+      --border: #263246;
+      --text: #f1f5f9;
+      --muted: #8b9bb4;
+
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --blue: #3b82f6;
+      --violet: #a855f7;
+      --teal: #14b8a6;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.4;
+      min-height: 100vh;
+      padding: 16px 20px 28px;
+    }
+
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .page {
+      max-width: 1280px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* Шапка */
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 18px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .brand-tag {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--blue);
+      font-weight: 700;
+      font-size: 12px;
+      letter-spacing: 0.06em;
+      padding: 4px 10px;
+      border-radius: 8px;
+      text-transform: uppercase;
+    }
+
+    .brand h1 {
+      font-size: 20px;
+      font-weight: 700;
+    }
+
+    .topbar-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    .btn:hover {
+      border-color: #3b4d6b;
+      background: #202c40;
+    }
+
+    .btn:active {
+      transform: translateY(1px);
+    }
+
+    .btn-primary {
+      background: rgba(59, 130, 246, 0.22);
+      border-color: var(--blue);
+      color: #bfdbfe;
+    }
+    .btn-primary:hover {
+      background: rgba(59, 130, 246, 0.32);
+    }
+
+    .btn-success {
+      background: rgba(34, 197, 94, 0.22);
+      border-color: var(--green);
+      color: #bbf7d0;
+    }
+    .btn-success:hover {
+      background: rgba(34, 197, 94, 0.32);
+    }
+
+    .btn-danger {
+      background: rgba(239, 68, 68, 0.16);
+      border-color: rgba(239, 68, 68, 0.6);
+      color: #fca5a5;
+    }
+    .btn-danger:hover {
+      background: rgba(239, 68, 68, 0.28);
+    }
+
+    /* Основная сетка: кликер + сводка */
+    .main-grid {
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 14px;
+      align-items: start;
+    }
+
+    @media (max-width: 960px) {
+      .main-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .section-label {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    /* Выбор модели и серии */
+    .controls-row {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 12px;
+      align-items: end;
+    }
+
+    .model-switch {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .model-btn {
+      padding: 11px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+      font-size: 16px;
+      font-weight: 800;
+      cursor: pointer;
+      font-family: inherit;
+    }
+
+    .model-btn[data-model="SmolVLA"].active {
+      border-color: var(--violet);
+      background: rgba(168, 85, 247, 0.18);
+      color: #e9d5ff;
+    }
+
+    .model-btn[data-model="ACT"].active {
+      border-color: var(--teal);
+      background: rgba(20, 184, 166, 0.18);
+      color: #99f6e4;
+    }
+
+    .series-box {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 6px 10px;
+    }
+
+    .series-box span {
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 700;
+    }
+
+    .series-num {
+      font-size: 16px;
+      font-weight: 800;
+      color: var(--text);
+      min-width: 24px;
+      text-align: center;
+    }
+
+    .btn-sm {
+      padding: 5px 9px;
+      font-size: 12px;
+      border-radius: 6px;
+    }
+
+    /* Точки сетки 1-7 */
+    .grid-points {
+      display: grid;
+      grid-template-columns: repeat(7, 1fr);
+      gap: 8px;
+    }
+
+    .grid-btn {
+      height: 44px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+      font-size: 16px;
+      font-weight: 800;
+      cursor: pointer;
+    }
+
+    .grid-btn:hover {
+      border-color: #475569;
+      color: var(--text);
+    }
+
+    .grid-btn.active {
+      background: rgba(59, 130, 246, 0.24);
+      border-color: var(--blue);
+      color: #dbeafe;
+    }
+
+    /* Секундомер */
+    .timer-panel {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+
+    .timer-display {
+      font-size: 34px;
+      font-weight: 800;
+      color: var(--text);
+      letter-spacing: -0.02em;
+    }
+
+    .timer-display.running {
+      color: #93c5fd;
+    }
+
+    .timer-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .manual-time {
+      width: 78px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 7px 8px;
+      font-size: 13px;
+      text-align: right;
+    }
+
+    /* Этапы: Взял -> Донёс -> В кружке */
+    .stages-row {
+      display: grid;
+      grid-template-columns: 1fr auto 1fr auto 1fr;
+      gap: 8px;
+      align-items: center;
+    }
+
+    @media (max-width: 600px) {
+      .stages-row {
+        grid-template-columns: 1fr;
+      }
+      .stage-arrow {
+        display: none;
+      }
+    }
+
+    .stage-arrow {
+      color: var(--muted);
+      font-weight: 800;
+      font-size: 16px;
+      text-align: center;
+    }
+
+    .stage-toggle {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 13px 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+      user-select: none;
+      font-family: inherit;
+    }
+
+    .stage-toggle.checked {
+      background: rgba(34, 197, 94, 0.2);
+      border-color: var(--green);
+      color: #bbf7d0;
+    }
+
+    /* Комментарий + кнопка фиксации */
+    .submit-row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .note-input {
+      flex: 1;
+      min-width: 180px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+      color: var(--text);
+      font-family: inherit;
+      font-size: 14px;
+    }
+
+    .note-input::placeholder {
+      color: #64748b;
+    }
+
+    .btn-record {
+      padding: 11px 20px;
+      font-size: 15px;
+      font-weight: 800;
+      border-radius: 9px;
+    }
+
+    .hint-line {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    /* Полоса 10 попыток текущей серии */
+    .series-bar {
+      display: grid;
+      grid-template-columns: repeat(10, 1fr);
+      gap: 6px;
+    }
+
+    .slot {
+      height: 34px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+      font-weight: 800;
+    }
+
+    .slot.success {
+      background: rgba(34, 197, 94, 0.24);
+      border-color: var(--green);
+      color: #bbf7d0;
+    }
+
+    .slot.partial {
+      background: rgba(245, 158, 11, 0.22);
+      border-color: var(--amber);
+      color: #fde68a;
+    }
+
+    .slot.fail {
+      background: rgba(239, 68, 68, 0.24);
+      border-color: var(--red);
+      color: #fecaca;
+    }
+
+    .slot.active {
+      background: rgba(59, 130, 246, 0.24);
+      border-color: var(--blue);
+      color: #bfdbfe;
+    }
+
+    /* Таблицы сводки и лога */
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    th, td {
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+      white-space: nowrap;
+    }
+
+    th {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      background: var(--surface-2);
+    }
+
+    td.num, th.num {
+      text-align: right;
+    }
+
+    .tag-model {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .tag-SmolVLA {
+      background: rgba(168, 85, 247, 0.18);
+      color: #e9d5ff;
+      border: 1px solid rgba(168, 85, 247, 0.5);
+    }
+
+    .tag-ACT {
+      background: rgba(20, 184, 166, 0.18);
+      color: #99f6e4;
+      border: 1px solid rgba(20, 184, 166, 0.5);
+    }
+
+    .badge-ok {
+      color: #86efac;
+      font-weight: 700;
+    }
+
+    .badge-partial {
+      color: #fcd34d;
+      font-weight: 700;
+    }
+
+    .badge-fail {
+      color: #fca5a5;
+      font-weight: 700;
+    }
+
+    .grid-summary {
+      display: grid;
+      grid-template-columns: repeat(7, 1fr);
+      gap: 6px;
+    }
+
+    .grid-stat-cell {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 6px;
+      text-align: center;
+      font-size: 12px;
+    }
+
+    .grid-stat-cell .pt {
+      font-weight: 800;
+      color: var(--muted);
+      margin-bottom: 2px;
+    }
+
+    .empty-msg {
+      padding: 20px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    /* Памятка для пользователя */
+    .guide-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 16px;
+    }
+
+    .guide-card summary {
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 700;
+      color: #93c5fd;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .guide-card summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .guide-body {
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      font-size: 13px;
+      color: #cbd5e1;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 12px;
+    }
+
+    .guide-body strong {
+      color: var(--text);
+    }
+
+    .guide-body ul {
+      margin-left: 16px;
+      margin-top: 4px;
+    }
+
+    .guide-body li {
+      margin-bottom: 3px;
+    }
+
+    /* Панель автосинхронизации */
+    .sync-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 16px;
+    }
+
+    .sync-toggle-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .sync-toggle-label input {
+      width: 16px;
+      height: 16px;
+      accent-color: var(--blue);
+      cursor: pointer;
+    }
+
+    .sync-status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--muted);
+    }
+
+    .sync-status-pill.online {
+      border-color: rgba(34, 197, 94, 0.5);
+      color: #86efac;
+    }
+
+    .sync-status-pill.offline {
+      border-color: rgba(245, 158, 11, 0.45);
+      color: #fcd34d;
+    }
+
+    .sync-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    .auto-banner {
+      display: none;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: rgba(59, 130, 246, 0.14);
+      border: 1px solid rgba(59, 130, 246, 0.55);
+      border-radius: 12px;
+      padding: 10px 16px;
+      font-size: 13px;
+    }
+
+    .auto-banner.visible {
+      display: flex;
+    }
+
+    .auto-banner.is-fail {
+      background: rgba(245, 158, 11, 0.14);
+      border-color: rgba(245, 158, 11, 0.6);
+    }
+
+    .auto-banner-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-tag">LeRobot SO-ARM101</span>
+        <h1>Трекер серий (10 попыток)</h1>
+      </div>
+
+      <div class="topbar-actions">
+        <a class="btn" href="./index.html" title="Открыть дашборд мониторинга">Мониторинг</a>
+        <button class="btn btn-primary" id="btn-copy-md" type="button">Копировать Markdown</button>
+        <button class="btn" id="btn-dl-md" type="button">Скачать .md</button>
+        <button class="btn" id="btn-dl-csv" type="button">Скачать CSV</button>
+        <button class="btn btn-danger" id="btn-clear-all" type="button">Очистить всё</button>
+      </div>
+    </header>
+
+    <!-- Памятка для того, кто пользуется трекером -->
+    <details class="guide-card" open>
+      <summary>
+        <span>Памятка ML-инженеру: как вести учёт попыток и не кликать лишнего</span>
+        <span class="section-label">свернуть / развернуть</span>
+      </summary>
+      <div class="guide-body">
+        <div>
+          <strong>Зачем этот экран:</strong>
+          <ul>
+            <li>Дашборд жюри (<span class="mono">index.html</span>) работает сам и ничего от тебя не требует.</li>
+            <li>Этот трекер — твой личный журнал для презентации: собирает статистику по <strong>точкам сетки (1–7)</strong>, воронку <strong>«Взял → Донёс → В кружке»</strong> и сравнивает <strong>SmolVLA vs ACT</strong>.</li>
+          </ul>
+        </div>
+        <div>
+          <strong>Авторежим с <span class="mono">main.py</span> (рекомендуется):</strong>
+          <ul>
+            <li>Включи галочку <strong>Автосинхронизация</strong> ниже (адрес по умолчанию <span class="mono">localhost:8000</span>, можно сменить через <span class="mono">?api=http://IP:8000</span>).</li>
+            <li>Перед запуском попытки нажми только <strong>точку сетки (1–7)</strong>.</li>
+            <li>Модель, таймер и итог (<span class="mono">+</span>/<span class="mono">-</span> из <span class="mono">main.py</span>) запишутся сами. При провале можно в 1 клик уточнить «Взял» или «Донёс» в верхнем баннере.</li>
+          </ul>
+        </div>
+        <div>
+          <strong>Ручной режим и выгрузка:</strong>
+          <ul>
+            <li>Если <span class="mono">main.py</span> выключен — выбирай модель, жми <span class="mono">Space</span> (таймер), этапы и <span class="mono">Enter</span>.</li>
+            <li>Данные хранятся в <span class="mono">localStorage</span> (переживают перезагрузку). Кнопки в шапке сразу отдают готовый <strong>Markdown</strong> и <strong>CSV</strong> для Excel.</li>
+          </ul>
+        </div>
+      </div>
+    </details>
+
+    <!-- Статус автосинхронизации с бэкендом -->
+    <div class="sync-bar">
+      <label class="sync-toggle-label">
+        <input type="checkbox" id="auto-sync-toggle" checked />
+        <span>Автосинхронизация с <span class="mono" id="sync-api-label">http://localhost:8000/status</span></span>
+      </label>
+      <div class="sync-status-pill offline mono" id="sync-status-pill">
+        <span class="sync-dot"></span>
+        <span id="sync-status-text">OFFLINE · ручной режим</span>
+      </div>
+    </div>
+
+    <!-- Баннер быстрого уточнения последней автозаписанной попытки -->
+    <div class="auto-banner" id="auto-banner">
+      <span id="auto-banner-text">Попытка записана автоматически.</span>
+      <div class="auto-banner-actions">
+        <button class="btn btn-sm" id="banner-picked" type="button">Уточнить: Взял</button>
+        <button class="btn btn-sm" id="banner-carried" type="button">Уточнить: Донёс</button>
+        <button class="btn btn-sm" id="banner-inmug" type="button">Успех (В кружке)</button>
+        <button class="btn btn-sm" id="banner-dismiss" type="button">Скрыть</button>
+      </div>
+    </div>
+
+    <div class="main-grid">
+      <!-- Левая колонка: кликер записи попытки -->
+      <section class="card">
+        <div class="card-header">
+          <span class="section-label">Новая попытка</span>
+          <span class="mono" id="series-progress-label">Серия #1 · 0 / 10</span>
+        </div>
+
+        <div class="controls-row">
+          <div>
+            <div class="section-label" style="margin-bottom: 6px;">Модель</div>
+            <div class="model-switch">
+              <button class="model-btn active" data-model="SmolVLA" type="button">SmolVLA</button>
+              <button class="model-btn" data-model="ACT" type="button">ACT</button>
+            </div>
+          </div>
+
+          <div>
+            <div class="section-label" style="margin-bottom: 6px;">Серия</div>
+            <div class="series-box">
+              <span>#</span>
+              <span class="series-num mono" id="series-number">1</span>
+              <button class="btn btn-sm" id="btn-new-series" type="button" title="Начать новую серию из 10">+ Новая</button>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="section-label" style="margin-bottom: 6px;">Точка сетки (1–7)</div>
+          <div class="grid-points" id="grid-points">
+            <button class="grid-btn active" data-point="1" type="button">1</button>
+            <button class="grid-btn" data-point="2" type="button">2</button>
+            <button class="grid-btn" data-point="3" type="button">3</button>
+            <button class="grid-btn" data-point="4" type="button">4</button>
+            <button class="grid-btn" data-point="5" type="button">5</button>
+            <button class="grid-btn" data-point="6" type="button">6</button>
+            <button class="grid-btn" data-point="7" type="button">7</button>
+          </div>
+        </div>
+
+        <div>
+          <div class="section-label" style="margin-bottom: 6px;">Таймер попытки</div>
+          <div class="timer-panel">
+            <div class="timer-display mono" id="timer-display">0.0 с</div>
+            <div class="timer-controls">
+              <button class="btn btn-primary" id="btn-timer-toggle" type="button">Старт</button>
+              <button class="btn" id="btn-timer-reset" type="button">Сброс</button>
+              <input
+                class="manual-time mono"
+                id="manual-time"
+                type="number"
+                min="0"
+                step="0.1"
+                placeholder="сек"
+                title="Ручной ввод времени (сек), если не использовался таймер"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="section-label" style="margin-bottom: 6px;">Этапы выполнения</div>
+          <div class="stages-row">
+            <button class="stage-toggle" id="stage-picked" type="button" aria-pressed="false">☐ Взял</button>
+            <span class="stage-arrow">&rarr;</span>
+            <button class="stage-toggle" id="stage-carried" type="button" aria-pressed="false">☐ Донёс</button>
+            <span class="stage-arrow">&rarr;</span>
+            <button class="stage-toggle" id="stage-inmug" type="button" aria-pressed="false">☐ В кружке</button>
+          </div>
+        </div>
+
+        <div class="submit-row">
+          <input
+            class="note-input"
+            id="note-input"
+            type="text"
+            maxlength="80"
+            placeholder="Заметка (необязательно): напр. задел край кружки"
+          />
+          <button class="btn btn-success btn-record" id="btn-record" type="button">Записать попытку</button>
+        </div>
+
+        <div class="series-bar" id="series-bar"></div>
+        <div class="hint-line">
+          Горячие клавиши: <span class="mono">Space</span> — таймер Старт/Стоп,
+          <span class="mono">1–7</span> — точка сетки,
+          <span class="mono">Enter</span> — записать попытку. Данные сохраняются в <span class="mono">localStorage</span>.
+        </div>
+      </section>
+
+      <!-- Правая колонка: сводка для презентации -->
+      <section class="card">
+        <div class="card-header">
+          <span class="section-label">Сводка для презентации</span>
+          <span class="mono" id="total-count-label">Всего: 0</span>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Модель</th>
+                <th class="num">Попыток</th>
+                <th class="num">Взял</th>
+                <th class="num">Донёс</th>
+                <th class="num">В кружке</th>
+                <th class="num">Ср. время</th>
+              </tr>
+            </thead>
+            <tbody id="summary-tbody"></tbody>
+          </table>
+        </div>
+
+        <div>
+          <div class="section-label" style="margin-bottom: 8px;">Успех по точкам сетки (1–7)</div>
+          <div class="grid-summary" id="grid-summary"></div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Журнал записанных попыток -->
+    <section class="card">
+      <div class="card-header">
+        <span class="section-label">Журнал попыток</span>
+        <button class="btn btn-sm" id="btn-undo-last" type="button">Отменить последнюю</button>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Время</th>
+              <th>Модель</th>
+              <th>Серия</th>
+              <th>Поп.</th>
+              <th>Точка</th>
+              <th class="num">Длит., с</th>
+              <th>Взял</th>
+              <th>Донёс</th>
+              <th>В кружке</th>
+              <th>Итог</th>
+              <th>Заметка</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="log-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const STORAGE_KEY = "so101_ml_logger_v1";
+    const MAX_PER_SERIES = 10;
+    const urlParams = new URLSearchParams(window.location.search);
+    const API_BASE = (urlParams.get("api") || "http://localhost:8000").replace(/\/$/, "");
+    const SYNC_POLL_MS = 400;
+
+    const state = {
+      model: "SmolVLA",
+      series: 1,
+      gridPoint: 1,
+      picked: false,
+      carried: false,
+      inMug: false,
+      timerRunning: false,
+      timerStartedAt: 0,
+      elapsedMs: 0,
+      autoSync: true,
+      attempts: [],
+    };
+
+    let timerInterval = null;
+    let syncTimerId = null;
+    let syncOnline = false;
+    let prevHistoryLen = null;
+    let lastRunningElapsedSec = 0;
+    let lastAutoAttemptId = null;
+
+    const els = {
+      seriesProgressLabel: document.getElementById("series-progress-label"),
+      seriesNumber: document.getElementById("series-number"),
+      timerDisplay: document.getElementById("timer-display"),
+      btnTimerToggle: document.getElementById("btn-timer-toggle"),
+      btnTimerReset: document.getElementById("btn-timer-reset"),
+      manualTime: document.getElementById("manual-time"),
+      stagePicked: document.getElementById("stage-picked"),
+      stageCarried: document.getElementById("stage-carried"),
+      stageInMug: document.getElementById("stage-inmug"),
+      noteInput: document.getElementById("note-input"),
+      btnRecord: document.getElementById("btn-record"),
+      btnNewSeries: document.getElementById("btn-new-series"),
+      btnUndoLast: document.getElementById("btn-undo-last"),
+      btnClearAll: document.getElementById("btn-clear-all"),
+      btnCopyMd: document.getElementById("btn-copy-md"),
+      btnDlMd: document.getElementById("btn-dl-md"),
+      btnDlCsv: document.getElementById("btn-dl-csv"),
+      seriesBar: document.getElementById("series-bar"),
+      totalCountLabel: document.getElementById("total-count-label"),
+      summaryTbody: document.getElementById("summary-tbody"),
+      gridSummary: document.getElementById("grid-summary"),
+      logTbody: document.getElementById("log-tbody"),
+      modelBtns: Array.from(document.querySelectorAll(".model-btn")),
+      gridBtns: Array.from(document.querySelectorAll(".grid-btn")),
+      autoSyncToggle: document.getElementById("auto-sync-toggle"),
+      syncApiLabel: document.getElementById("sync-api-label"),
+      syncStatusPill: document.getElementById("sync-status-pill"),
+      syncStatusText: document.getElementById("sync-status-text"),
+      autoBanner: document.getElementById("auto-banner"),
+      autoBannerText: document.getElementById("auto-banner-text"),
+      bannerPicked: document.getElementById("banner-picked"),
+      bannerCarried: document.getElementById("banner-carried"),
+      bannerInMug: document.getElementById("banner-inmug"),
+      bannerDismiss: document.getElementById("banner-dismiss"),
+    };
+
+    function loadState() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.attempts)) {
+          state.attempts = parsed.attempts;
+        }
+        if (parsed && (parsed.model === "SmolVLA" || parsed.model === "ACT")) {
+          state.model = parsed.model;
+        }
+        if (parsed && Number.isInteger(parsed.series) && parsed.series >= 1) {
+          state.series = parsed.series;
+        }
+        if (parsed && Number.isInteger(parsed.gridPoint) && parsed.gridPoint >= 1 && parsed.gridPoint <= 7) {
+          state.gridPoint = parsed.gridPoint;
+        }
+        if (parsed && typeof parsed.autoSync === "boolean") {
+          state.autoSync = parsed.autoSync;
+        }
+      } catch (err) {
+        console.warn("Не удалось прочитать localStorage:", err);
+      }
+    }
+
+    function saveState() {
+      try {
+        localStorage.setItem(
+          STORAGE_KEY,
+          JSON.stringify({
+            model: state.model,
+            series: state.series,
+            gridPoint: state.gridPoint,
+            autoSync: state.autoSync,
+            attempts: state.attempts,
+          })
+        );
+      } catch (err) {
+        console.warn("Не удалось сохранить в localStorage:", err);
+      }
+    }
+
+    function getCurrentElapsedSec() {
+      const totalMs = state.timerRunning
+        ? state.elapsedMs + (performance.now() - state.timerStartedAt)
+        : state.elapsedMs;
+      return Math.max(0, totalMs / 1000);
+    }
+
+    function updateTimerUI() {
+      const sec = getCurrentElapsedSec();
+      els.timerDisplay.textContent = `${sec.toFixed(1)} с`;
+      els.timerDisplay.classList.toggle("running", state.timerRunning);
+      els.btnTimerToggle.textContent = state.timerRunning ? "Стоп" : "Старт";
+    }
+
+    function startTimer() {
+      if (state.timerRunning) return;
+      state.timerRunning = true;
+      state.timerStartedAt = performance.now();
+      if (!timerInterval) {
+        timerInterval = setInterval(updateTimerUI, 100);
+      }
+      updateTimerUI();
+    }
+
+    function stopTimer() {
+      if (!state.timerRunning) return;
+      state.elapsedMs += performance.now() - state.timerStartedAt;
+      state.timerRunning = false;
+      if (timerInterval) {
+        clearInterval(timerInterval);
+        timerInterval = null;
+      }
+      updateTimerUI();
+    }
+
+    function resetTimer() {
+      stopTimer();
+      state.elapsedMs = 0;
+      els.manualTime.value = "";
+      updateTimerUI();
+    }
+
+    function setStages(picked, carried, inMug) {
+      state.picked = Boolean(picked);
+      state.carried = Boolean(carried);
+      state.inMug = Boolean(inMug);
+
+      const syncBtn = (btn, label, active) => {
+        btn.classList.toggle("checked", active);
+        btn.setAttribute("aria-pressed", String(active));
+        btn.textContent = `${active ? "☑" : "☐"} ${label}`;
+      };
+
+      syncBtn(els.stagePicked, "Взял", state.picked);
+      syncBtn(els.stageCarried, "Донёс", state.carried);
+      syncBtn(els.stageInMug, "В кружке", state.inMug);
+    }
+
+    function getSeriesAttempts(model, series) {
+      return state.attempts.filter((a) => a.model === model && a.series === series);
+    }
+
+    function getNextSeriesNumber(model) {
+      const existing = state.attempts
+        .filter((a) => a.model === model)
+        .map((a) => a.series);
+      return existing.length ? Math.max(...existing) + 1 : 1;
+    }
+
+    function syncSeriesForModel(model) {
+      const seriesNums = state.attempts
+        .filter((a) => a.model === model)
+        .map((a) => a.series);
+      state.series = seriesNums.length ? Math.max(...seriesNums) : 1;
+    }
+
+    function formatPct(count, total) {
+      if (!total) return "0%";
+      return `${Math.round((count / total) * 100)}%`;
+    }
+
+    function calcModelStats(list) {
+      const total = list.length;
+      const picked = list.filter((x) => x.picked).length;
+      const carried = list.filter((x) => x.carried).length;
+      const inMug = list.filter((x) => x.inMug).length;
+      const timed = list.filter((x) => Number.isFinite(x.durationSec) && x.durationSec > 0);
+      const avgSec = timed.length
+        ? timed.reduce((acc, x) => acc + x.durationSec, 0) / timed.length
+        : 0;
+      return { total, picked, carried, inMug, avgSec };
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function renderControls() {
+      els.modelBtns.forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.model === state.model);
+      });
+      els.gridBtns.forEach((btn) => {
+        btn.classList.toggle("active", Number(btn.dataset.point) === state.gridPoint);
+      });
+
+      els.seriesNumber.textContent = String(state.series);
+      const currentSeriesList = getSeriesAttempts(state.model, state.series);
+      els.seriesProgressLabel.textContent = `Серия #${state.series} (${state.model}) · ${currentSeriesList.length} / ${MAX_PER_SERIES}`;
+
+      els.seriesBar.innerHTML = "";
+      for (let i = 0; i < MAX_PER_SERIES; i++) {
+        const slot = document.createElement("div");
+        slot.className = "slot mono";
+        const item = currentSeriesList[i];
+        if (item) {
+          if (item.inMug) {
+            slot.classList.add("success");
+            slot.textContent = "✓";
+          } else if (item.picked || item.carried) {
+            slot.classList.add("partial");
+            slot.textContent = "~";
+          } else {
+            slot.classList.add("fail");
+            slot.textContent = "✕";
+          }
+          slot.title = `Попытка ${i + 1}: точка ${item.gridPoint}, ${item.durationSec.toFixed(1)} с`;
+        } else if (i === currentSeriesList.length) {
+          slot.classList.add("active");
+          slot.textContent = String(i + 1);
+        } else {
+          slot.textContent = String(i + 1);
+        }
+        els.seriesBar.appendChild(slot);
+      }
+    }
+
+    function renderSummary() {
+      els.totalCountLabel.textContent = `Всего: ${state.attempts.length}`;
+
+      const rows = [
+        { label: "SmolVLA", list: state.attempts.filter((x) => x.model === "SmolVLA") },
+        { label: "ACT", list: state.attempts.filter((x) => x.model === "ACT") },
+        { label: "Итого", list: state.attempts },
+      ];
+
+      els.summaryTbody.innerHTML = rows
+        .map(({ label, list }) => {
+          const s = calcModelStats(list);
+          const modelCell =
+            label === "Итого"
+              ? `<strong>${label}</strong>`
+              : `<span class="tag-model tag-${label}">${label}</span>`;
+          return `
+            <tr>
+              <td>${modelCell}</td>
+              <td class="num mono">${s.total}</td>
+              <td class="num mono">${s.picked} (${formatPct(s.picked, s.total)})</td>
+              <td class="num mono">${s.carried} (${formatPct(s.carried, s.total)})</td>
+              <td class="num mono"><strong>${s.inMug} (${formatPct(s.inMug, s.total)})</strong></td>
+              <td class="num mono">${s.avgSec > 0 ? `${s.avgSec.toFixed(1)} с` : "—"}</td>
+            </tr>
+          `;
+        })
+        .join("");
+
+      let gridHtml = "";
+      for (let pt = 1; pt <= 7; pt++) {
+        const ptList = state.attempts.filter((x) => x.gridPoint === pt);
+        const okCount = ptList.filter((x) => x.inMug).length;
+        gridHtml += `
+          <div class="grid-stat-cell mono">
+            <div class="pt">Т${pt}</div>
+            <div>${okCount}/${ptList.length}</div>
+          </div>
+        `;
+      }
+      els.gridSummary.innerHTML = gridHtml;
+    }
+
+    function renderLog() {
+      if (state.attempts.length === 0) {
+        els.logTbody.innerHTML = `
+          <tr>
+            <td colspan="13" class="empty-msg">Пока нет записанных попыток. Выбери модель, точку сетки и нажми «Записать попытку».</td>
+          </tr>
+        `;
+        return;
+      }
+
+      const rows = [...state.attempts].reverse().map((item, revIdx) => {
+        const globalIdx = state.attempts.length - revIdx;
+        let outcome = `<span class="badge-fail">Провал</span>`;
+        if (item.inMug) {
+          outcome = `<span class="badge-ok">Успех</span>`;
+        } else if (item.carried) {
+          outcome = `<span class="badge-partial">Донёс</span>`;
+        } else if (item.picked) {
+          outcome = `<span class="badge-partial">Взял</span>`;
+        }
+
+        return `
+          <tr>
+            <td class="mono">${globalIdx}</td>
+            <td class="mono">${escapeHtml(item.ts)}</td>
+            <td><span class="tag-model tag-${item.model}">${escapeHtml(item.model)}</span></td>
+            <td class="mono">#${item.series}</td>
+            <td class="mono">${item.attempt}/${MAX_PER_SERIES}</td>
+            <td class="mono">Т${item.gridPoint}</td>
+            <td class="num mono">${item.durationSec.toFixed(1)}</td>
+            <td>${item.picked ? "✓" : "—"}</td>
+            <td>${item.carried ? "✓" : "—"}</td>
+            <td>${item.inMug ? "✓" : "—"}</td>
+            <td>${outcome}</td>
+            <td>${escapeHtml(item.note || "—")}</td>
+            <td>
+              <button class="btn btn-sm btn-danger" data-del-id="${escapeHtml(item.id)}" type="button" title="Удалить запись">✕</button>
+            </td>
+          </tr>
+        `;
+      });
+
+      els.logTbody.innerHTML = rows.join("");
+    }
+
+    function renderAll() {
+      renderControls();
+      renderSummary();
+      renderLog();
+    }
+
+    function appendAttempt({ model, gridPoint, durationSec, picked, carried, inMug, note }) {
+      let currentSeriesList = getSeriesAttempts(model, state.series);
+      if (currentSeriesList.length >= MAX_PER_SERIES) {
+        state.series = getNextSeriesNumber(model);
+        currentSeriesList = [];
+      }
+
+      const now = new Date();
+      const ts = now.toTimeString().slice(0, 8);
+      const entry = {
+        id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        ts,
+        model,
+        series: state.series,
+        attempt: currentSeriesList.length + 1,
+        gridPoint,
+        durationSec: Math.round(Math.max(0, durationSec) * 10) / 10,
+        picked: Boolean(picked),
+        carried: Boolean(carried),
+        inMug: Boolean(inMug),
+        note: String(note || "").trim(),
+      };
+
+      state.attempts.push(entry);
+      saveState();
+      renderAll();
+      return entry;
+    }
+
+    function recordAttempt() {
+      if (state.timerRunning) {
+        stopTimer();
+      }
+
+      const manualVal = parseFloat(els.manualTime.value);
+      const durationSec = Number.isFinite(manualVal) && manualVal >= 0
+        ? Math.round(manualVal * 10) / 10
+        : Math.round(getCurrentElapsedSec() * 10) / 10;
+
+      appendAttempt({
+        model: state.model,
+        gridPoint: state.gridPoint,
+        durationSec,
+        picked: state.picked,
+        carried: state.carried,
+        inMug: state.inMug,
+        note: els.noteInput.value,
+      });
+
+      els.noteInput.value = "";
+      resetTimer();
+      setStages(false, false, false);
+    }
+
+    function buildMarkdown() {
+      const summaryLines = [
+        "### Сводка экспериментов (SO-ARM101: чайный пакетик → кружка)",
+        "",
+        "| Модель | Попыток | Взял | Донёс | В кружке (Успех) | Ср. время (с) |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: |",
+      ];
+
+      ["SmolVLA", "ACT"].forEach((m) => {
+        const s = calcModelStats(state.attempts.filter((x) => x.model === m));
+        summaryLines.push(
+          `| ${m} | ${s.total} | ${s.picked} (${formatPct(s.picked, s.total)}) | ${s.carried} (${formatPct(s.carried, s.total)}) | ${s.inMug} (${formatPct(s.inMug, s.total)}) | ${s.avgSec > 0 ? s.avgSec.toFixed(1) : "—"} |`
+        );
+      });
+
+      const totalStats = calcModelStats(state.attempts);
+      summaryLines.push(
+        `| **Итого** | **${totalStats.total}** | **${totalStats.picked} (${formatPct(totalStats.picked, totalStats.total)})** | **${totalStats.carried} (${formatPct(totalStats.carried, totalStats.total)})** | **${totalStats.inMug} (${formatPct(totalStats.inMug, totalStats.total)})** | **${totalStats.avgSec > 0 ? totalStats.avgSec.toFixed(1) : "—"}** |`
+      );
+
+      summaryLines.push(
+        "",
+        "### Журнал попыток",
+        "",
+        "| # | Время | Модель | Серия | Поп. | Точка | Длит. (с) | Взял | Донёс | В кружке | Заметка |",
+        "| ---: | :--- | :--- | ---: | ---: | ---: | ---: | :---: | :---: | :---: | :--- |"
+      );
+
+      state.attempts.forEach((item, idx) => {
+        const cleanNote = (item.note || "—").replace(/\|/g, "\\|");
+        summaryLines.push(
+          `| ${idx + 1} | ${item.ts} | ${item.model} | #${item.series} | ${item.attempt}/${MAX_PER_SERIES} | Т${item.gridPoint} | ${item.durationSec.toFixed(1)} | ${item.picked ? "✓" : "—"} | ${item.carried ? "✓" : "—"} | ${item.inMug ? "✓" : "—"} | ${cleanNote} |`
+        );
+      });
+
+      return summaryLines.join("\n") + "\n";
+    }
+
+    function csvCell(value) {
+      const s = String(value ?? "");
+      if (/[",\r\n]/.test(s)) {
+        return `"${s.replace(/"/g, '""')}"`;
+      }
+      return s;
+    }
+
+    function buildCsv() {
+      const headers = [
+        "No",
+        "Time",
+        "Model",
+        "Series",
+        "Attempt",
+        "GridPoint",
+        "DurationSec",
+        "Picked",
+        "Carried",
+        "InMug",
+        "Note",
+      ];
+      const lines = [headers.join(",")];
+      state.attempts.forEach((item, idx) => {
+        lines.push(
+          [
+            idx + 1,
+            item.ts,
+            item.model,
+            item.series,
+            item.attempt,
+            item.gridPoint,
+            item.durationSec.toFixed(1),
+            item.picked ? 1 : 0,
+            item.carried ? 1 : 0,
+            item.inMug ? 1 : 0,
+            item.note || "",
+          ]
+            .map(csvCell)
+            .join(",")
+        );
+      });
+      // UTF-8 BOM для корректного открытия русских символов в Excel на Windows
+      return "\uFEFF" + lines.join("\r\n") + "\r\n";
+    }
+
+    function downloadFile(filename, content, mimeType) {
+      const blob = new Blob([content], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function dateStamp() {
+      const d = new Date();
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}`;
+    }
+
+    async function copyMarkdown() {
+      const md = buildMarkdown();
+      let copied = false;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        try {
+          await navigator.clipboard.writeText(md);
+          copied = true;
+        } catch (_) {
+          copied = false;
+        }
+      }
+      if (!copied) {
+        const ta = document.createElement("textarea");
+        ta.value = md;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand("copy");
+        ta.remove();
+      }
+      const prev = els.btnCopyMd.textContent;
+      els.btnCopyMd.textContent = copied ? "Скопировано!" : "Ошибка копирования";
+      setTimeout(() => {
+        els.btnCopyMd.textContent = prev;
+      }, 1500);
+    }
+
+    // Обработчики
+    els.modelBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.model = btn.dataset.model;
+        syncSeriesForModel(state.model);
+        saveState();
+        renderAll();
+      });
+    });
+
+    els.gridBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.gridPoint = Number(btn.dataset.point);
+        saveState();
+        renderControls();
+      });
+    });
+
+    els.btnNewSeries.addEventListener("click", () => {
+      const current = getSeriesAttempts(state.model, state.series);
+      if (current.length === 0) return;
+      state.series = getNextSeriesNumber(state.model);
+      saveState();
+      renderControls();
+    });
+
+    els.btnTimerToggle.addEventListener("click", () => {
+      if (state.timerRunning) stopTimer();
+      else startTimer();
+    });
+
+    els.btnTimerReset.addEventListener("click", resetTimer);
+
+    els.stagePicked.addEventListener("click", () => {
+      const next = !state.picked;
+      setStages(next, next ? state.carried : false, next ? state.inMug : false);
+    });
+
+    els.stageCarried.addEventListener("click", () => {
+      const next = !state.carried;
+      setStages(next ? true : state.picked, next, next ? state.inMug : false);
+    });
+
+    els.stageInMug.addEventListener("click", () => {
+      const next = !state.inMug;
+      setStages(next ? true : state.picked, next ? true : state.carried, next);
+    });
+
+    els.btnRecord.addEventListener("click", recordAttempt);
+
+    els.btnUndoLast.addEventListener("click", () => {
+      if (state.attempts.length === 0) return;
+      state.attempts.pop();
+      syncSeriesForModel(state.model);
+      saveState();
+      renderAll();
+    });
+
+    els.btnClearAll.addEventListener("click", () => {
+      if (state.attempts.length === 0) return;
+      if (!confirm("Удалить все записанные попытки из памяти браузера?")) return;
+      state.attempts = [];
+      state.series = 1;
+      saveState();
+      renderAll();
+    });
+
+    els.logTbody.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-del-id]");
+      if (!btn) return;
+      const id = btn.dataset.delId;
+      state.attempts = state.attempts.filter((x) => x.id !== id);
+      syncSeriesForModel(state.model);
+      saveState();
+      renderAll();
+    });
+
+    els.btnCopyMd.addEventListener("click", copyMarkdown);
+    els.btnDlMd.addEventListener("click", () => {
+      downloadFile(`so101_results_${dateStamp()}.md`, buildMarkdown(), "text/markdown;charset=utf-8");
+    });
+    els.btnDlCsv.addEventListener("click", () => {
+      downloadFile(`so101_results_${dateStamp()}.csv`, buildCsv(), "text/csv;charset=utf-8");
+    });
+
+    document.addEventListener("keydown", (e) => {
+      const tag = document.activeElement ? document.activeElement.tagName : "";
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+
+      if (e.code === "Space") {
+        e.preventDefault();
+        if (state.timerRunning) stopTimer();
+        else startTimer();
+      } else if (e.key >= "1" && e.key <= "7") {
+        state.gridPoint = Number(e.key);
+        saveState();
+        renderControls();
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        recordAttempt();
+      }
+    });
+
+    function showAutoBanner(entry) {
+      lastAutoAttemptId = entry.id;
+      els.autoBanner.classList.add("visible");
+      els.autoBanner.classList.toggle("is-fail", !entry.inMug);
+      const verdict = entry.inMug ? "Успех (В кружке)" : "Провал — уточни этап, если робот взял или донёс";
+      els.autoBannerText.textContent =
+        `Автозаписано #${entry.series} · поп. ${entry.attempt}/${MAX_PER_SERIES} (${entry.model}, Т${entry.gridPoint}, ${entry.durationSec.toFixed(1)} с): ${verdict}`;
+    }
+
+    function updateLastAutoAttempt(picked, carried, inMug) {
+      if (!lastAutoAttemptId) return;
+      const item = state.attempts.find((x) => x.id === lastAutoAttemptId);
+      if (!item) return;
+      item.picked = picked;
+      item.carried = carried;
+      item.inMug = inMug;
+      saveState();
+      renderAll();
+      showAutoBanner(item);
+    }
+
+    function setSyncPill(online, text) {
+      syncOnline = online;
+      els.syncStatusPill.classList.toggle("online", online);
+      els.syncStatusPill.classList.toggle("offline", !online);
+      els.syncStatusText.textContent = text;
+    }
+
+    function applyRemoteStatus(data) {
+      const remoteModel = data.model === "SmolVLA" || data.model === "ACT" ? data.model : null;
+      const remoteStatus = String(data.status || "IDLE").toUpperCase();
+      const history = Array.isArray(data.history) ? data.history : [];
+      const elapsedSec = Number(data.elapsed_sec) || 0;
+
+      if (remoteModel && remoteModel !== state.model) {
+        state.model = remoteModel;
+        syncSeriesForModel(state.model);
+        saveState();
+        renderAll();
+      }
+
+      if (remoteStatus === "RUNNING") {
+        lastRunningElapsedSec = elapsedSec;
+      }
+
+      // Пока локальный ручной секундомер не запущен, показываем время активной попытки с сервера
+      if (!state.timerRunning && remoteStatus === "RUNNING") {
+        state.elapsedMs = Math.round(elapsedSec * 1000);
+        updateTimerUI();
+      }
+
+      setSyncPill(
+        true,
+        `ONLINE · ${data.model || "IDLE"} · ${remoteStatus} (${elapsedSec.toFixed(1)} с)`
+      );
+
+      // Первый опрос только синхронизирует базовую длину history без ложных записей
+      if (prevHistoryLen === null) {
+        prevHistoryLen = history.length;
+        return;
+      }
+
+      // Сброс серии на стороне main.py ([r]) — начинаем новую серию в трекере
+      if (history.length < prevHistoryLen) {
+        if (getSeriesAttempts(state.model, state.series).length > 0) {
+          state.series = getNextSeriesNumber(state.model);
+          saveState();
+          renderAll();
+        }
+        prevHistoryLen = history.length;
+        return;
+      }
+
+      // В main.py зафиксирован новый результат ([+] или [-])
+      if (history.length > prevHistoryLen) {
+        const targetModel = remoteModel || state.model;
+        for (let i = prevHistoryLen; i < history.length; i++) {
+          const res = history[i];
+          const isSuccess = res === "success" || res === "ok";
+          const usedSec = elapsedSec > 0 ? elapsedSec : lastRunningElapsedSec;
+          const entry = appendAttempt({
+            model: targetModel,
+            gridPoint: state.gridPoint,
+            durationSec: usedSec,
+            picked: isSuccess,
+            carried: isSuccess,
+            inMug: isSuccess,
+            note: els.noteInput.value,
+          });
+          showAutoBanner(entry);
+        }
+        els.noteInput.value = "";
+        lastRunningElapsedSec = 0;
+        if (!state.timerRunning) {
+          resetTimer();
+        }
+        prevHistoryLen = history.length;
+      }
+    }
+
+    async function pollSync() {
+      if (!state.autoSync) return;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 1200);
+
+      try {
+        const res = await fetch(`${API_BASE}/status`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        applyRemoteStatus(data);
+      } catch (_) {
+        prevHistoryLen = null;
+        setSyncPill(false, "OFFLINE · ручной режим");
+      } finally {
+        clearTimeout(timeout);
+        if (state.autoSync) {
+          syncTimerId = setTimeout(pollSync, SYNC_POLL_MS);
+        }
+      }
+    }
+
+    function startAutoSync() {
+      if (syncTimerId) {
+        clearTimeout(syncTimerId);
+        syncTimerId = null;
+      }
+      if (!state.autoSync) {
+        prevHistoryLen = null;
+        setSyncPill(false, "ПАУЗА · ручной режим");
+        return;
+      }
+      pollSync();
+    }
+
+    els.autoSyncToggle.addEventListener("change", () => {
+      state.autoSync = els.autoSyncToggle.checked;
+      saveState();
+      startAutoSync();
+    });
+
+    els.bannerPicked.addEventListener("click", () => updateLastAutoAttempt(true, false, false));
+    els.bannerCarried.addEventListener("click", () => updateLastAutoAttempt(true, true, false));
+    els.bannerInMug.addEventListener("click", () => updateLastAutoAttempt(true, true, true));
+    els.bannerDismiss.addEventListener("click", () => {
+      els.autoBanner.classList.remove("visible");
+    });
+
+    // Инициализация
+    loadState();
+    els.syncApiLabel.textContent = `${API_BASE}/status`;
+    els.autoSyncToggle.checked = state.autoSync;
+    setStages(false, false, false);
+    updateTimerUI();
+    renderAll();
+    startAutoSync();
+  </script>
+</body>
+</html>
