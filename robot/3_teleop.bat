@@ -7,5 +7,6 @@ lerobot-teleoperate ^
   --robot.id=%FOLLOWER_ID% ^
   --teleop.type=so101_leader ^
   --teleop.port=%LEADER_PORT% ^
-  --teleop.id=%LEADER_ID%
+  --teleop.id=%LEADER_ID% ^
+  --fps=%FPS%
 pause
