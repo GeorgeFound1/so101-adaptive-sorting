@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SO-ARM101 · Мониторинг стенда</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div class="dashboard">
+    <!-- Шапка -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-tag">LeRobot SO-ARM101</span>
+        <h1>Tea Bag &rarr; Mug</h1>
+      </div>
+
+      <div class="topbar-right">
+        <div class="model-pill" id="model-pill" data-model="IDLE">
+          <span class="label">МОДЕЛЬ</span>
+          <span class="value" id="model-name">—</span>
+        </div>
+
+        <div class="fps-pill">
+          <span class="label">FPS</span>
+          <span class="value mono" id="fps-value">0.0</span>
+        </div>
+
+        <div class="conn-pill offline" id="conn-pill">
+          <span class="dot"></span>
+          <span id="conn-text">OFFLINE</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Видеопотоки (2 камеры 640x480) -->
+    <main class="cameras-grid">
+      <section class="cam-card">
+        <div class="cam-header">
+          <span class="cam-title">WRIST CAMERA</span>
+          <span class="cam-meta mono">640&times;480 · /video/wrist</span>
+        </div>
+        <div class="cam-frame">
+          <img id="cam-wrist" alt="Wrist Camera" />
+          <div class="cam-overlay" id="overlay-wrist">Ожидание видеопотока...</div>
+        </div>
+      </section>
+
+      <section class="cam-card">
+        <div class="cam-header">
+          <span class="cam-title">OVERVIEW CAMERA</span>
+          <span class="cam-meta mono">640&times;480 · /video/overview</span>
+        </div>
+        <div class="cam-frame">
+          <img id="cam-overview" alt="Overview Camera" />
+          <div class="cam-overlay" id="overlay-overview">Ожидание видеопотока...</div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Нижняя панель телеметрии -->
+    <footer class="telemetry">
+      <!-- Блок 1: Статус и сообщение -->
+      <div class="card status-card">
+        <div class="card-top">
+          <span class="card-label">СТАТУС СИСТЕМЫ</span>
+          <span class="timer mono" id="elapsed-time">0.0s</span>
+        </div>
+        <div class="status-row">
+          <span class="status-badge" id="status-badge" data-status="OFFLINE">OFFLINE</span>
+          <span class="status-message" id="status-message">Ожидание подключения к localhost:8000...</span>
+        </div>
+      </div>
+
+      <!-- Блок 2: Счётчик попыток и история 0/10 -->
+      <div class="card attempts-card">
+        <div class="card-top">
+          <span class="card-label">СЕРИЯ ПОПЫТОК</span>
+          <div class="counters mono">
+            <span class="attempt-big" id="attempt-counter">0 / 10</span>
+            <span class="success-pill" id="success-rate">Успешно: 0 (0%)</span>
+          </div>
+        </div>
+        <div class="history-bar" id="history-bar">
+          <!-- 10 слотов генерируются из app.js -->
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
