@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SO-ARM101 · Операторский пульт</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #131a26;
+      --surface-2: #1a2434;
+      --border: #263246;
+      --text: #f1f5f9;
+      --muted: #8b9bb4;
+
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --blue: #3b82f6;
+      --violet: #a855f7;
+      --teal: #14b8a6;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.4;
+      min-height: 100vh;
+      padding: 18px 20px 28px;
+    }
+
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .page {
+      max-width: 980px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 18px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .brand-tag {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--blue);
+      font-weight: 700;
+      font-size: 12px;
+      letter-spacing: 0.06em;
+      padding: 4px 10px;
+      border-radius: 8px;
+      text-transform: uppercase;
+    }
+
+    .brand h1 {
+      font-size: 20px;
+      font-weight: 700;
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .conn-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .conn-pill .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    .conn-pill.online {
+      border-color: rgba(34, 197, 94, 0.5);
+      color: var(--green);
+    }
+
+    .conn-pill.offline {
+      border-color: rgba(239, 68, 68, 0.5);
+      color: var(--red);
+    }
+
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 14px;
+      font-weight: 700;
+      padding: 10px 15px;
+      border-radius: 9px;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    .btn:hover:not(:disabled) {
+      border-color: #425675;
+      background: #202c40;
+    }
+
+    .btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .btn-sm {
+      padding: 7px 12px;
+      font-size: 13px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .section-label {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    /* Текущая телеметрия */
+    .telemetry-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+    }
+
+    @media (max-width: 720px) {
+      .telemetry-grid {
+        grid-template-columns: repeat(2, 1fr);
+      }
+    }
+
+    .stat-box {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+
+    .stat-box .k {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--muted);
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+    }
+
+    .stat-box .v {
+      font-size: 20px;
+      font-weight: 800;
+      margin-top: 2px;
+    }
+
+    /* Кнопки выбора модели */
+    .model-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+    }
+
+    .model-btn {
+      padding: 14px 12px;
+      font-size: 16px;
+      font-weight: 800;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+      cursor: pointer;
+      font-family: inherit;
+    }
+
+    .model-btn:hover {
+      color: var(--text);
+      border-color: #425675;
+    }
+
+    .model-btn[data-model="IDLE"].active {
+      border-color: var(--amber);
+      background: rgba(245, 158, 11, 0.18);
+      color: #fde68a;
+    }
+
+    .model-btn[data-model="SmolVLA"].active {
+      border-color: var(--violet);
+      background: rgba(168, 85, 247, 0.2);
+      color: #e9d5ff;
+    }
+
+    .model-btn[data-model="ACT"].active {
+      border-color: var(--teal);
+      background: rgba(20, 184, 166, 0.2);
+      color: #99f6e4;
+    }
+
+    /* Управление попытками */
+    .actions-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+    }
+
+    @media (max-width: 640px) {
+      .actions-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .btn-blue {
+      background: rgba(59, 130, 246, 0.22);
+      border-color: var(--blue);
+      color: #bfdbfe;
+    }
+
+    .btn-green {
+      background: rgba(34, 197, 94, 0.22);
+      border-color: var(--green);
+      color: #bbf7d0;
+    }
+
+    .btn-red {
+      background: rgba(239, 68, 68, 0.2);
+      border-color: var(--red);
+      color: #fecaca;
+    }
+
+    .btn-amber {
+      background: rgba(245, 158, 11, 0.2);
+      border-color: var(--amber);
+      color: #fde68a;
+    }
+
+    .feedback-bar {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 14px;
+      font-size: 14px;
+      color: #cbd5e1;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .feedback-bar.error {
+      border-color: var(--red);
+      color: #fecaca;
+    }
+
+    .history-bar {
+      display: grid;
+      grid-template-columns: repeat(10, 1fr);
+      gap: 6px;
+      height: 32px;
+    }
+
+    .slot {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 800;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+
+    .slot.success {
+      background: rgba(34, 197, 94, 0.24);
+      border-color: var(--green);
+      color: #bbf7d0;
+    }
+
+    .slot.fail {
+      background: rgba(239, 68, 68, 0.24);
+      border-color: var(--red);
+      color: #fecaca;
+    }
+
+    .slot.active {
+      background: rgba(59, 130, 246, 0.24);
+      border-color: var(--blue);
+      color: #bfdbfe;
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-tag">LeRobot SO-ARM101</span>
+        <h1>Операторский пульт</h1>
+      </div>
+
+      <div class="topbar-right">
+        <a class="btn btn-sm" href="./index.html">Витрина жюри</a>
+        <a class="btn btn-sm" href="./logger.html">Трекер серий</a>
+        <div class="conn-pill offline mono" id="conn-pill">
+          <span class="dot"></span>
+          <span id="conn-text">OFFLINE</span>
+        </div>
+      </div>
+    </header>
+
+    <section class="card">
+      <div class="section-label">Состояние бэкенда (<span class="mono" id="api-label">http://localhost:8000</span>)</div>
+      <div class="telemetry-grid">
+        <div class="stat-box">
+          <div class="k">Модель</div>
+          <div class="v" id="st-model">—</div>
+        </div>
+        <div class="stat-box">
+          <div class="k">Статус</div>
+          <div class="v" id="st-status">OFFLINE</div>
+        </div>
+        <div class="stat-box">
+          <div class="k">Попытка / Успехи</div>
+          <div class="v mono" id="st-attempt">0 / 10 (0)</div>
+        </div>
+        <div class="stat-box">
+          <div class="k">Таймер / FPS</div>
+          <div class="v mono" id="st-time">0.0s · 0.0</div>
+        </div>
+      </div>
+      <div class="history-bar" id="history-bar"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-label">Выбор модели на бэкенде (POST /control/model)</div>
+      <div class="model-grid">
+        <button class="model-btn" data-model="IDLE" type="button">IDLE</button>
+        <button class="model-btn" data-model="SmolVLA" type="button">SmolVLA</button>
+        <button class="model-btn" data-model="ACT" type="button">ACT</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-label">Управление серией и стендом (POST /control/*)</div>
+      <div class="actions-grid">
+        <button class="btn btn-blue" data-endpoint="/control/start" type="button">Старт попытки</button>
+        <button class="btn btn-green" data-endpoint="/control/result" data-body='{"success":true}' type="button">Успех (+)</button>
+        <button class="btn btn-red" data-endpoint="/control/result" data-body='{"success":false}' type="button">Провал (-)</button>
+        <button class="btn btn-amber" data-endpoint="/control/home" type="button">Поза HOME</button>
+        <button class="btn" data-endpoint="/control/cameras" type="button">Камеры (захват/сброс)</button>
+        <button class="btn" data-endpoint="/control/reset" type="button">Сброс серии</button>
+      </div>
+      <button class="btn btn-red" data-endpoint="/control/stop" type="button">Экстренный стоп (STOPPED)</button>
+      <div class="feedback-bar" id="feedback-bar">
+        <span id="feedback-text">Ожидание подключения к серверу...</span>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const API_BASE = (params.get("api") || "http://localhost:8000").replace(/\/$/, "");
+    const POLL_MS = 300;
+
+    const els = {
+      apiLabel: document.getElementById("api-label"),
+      connPill: document.getElementById("conn-pill"),
+      connText: document.getElementById("conn-text"),
+      stModel: document.getElementById("st-model"),
+      stStatus: document.getElementById("st-status"),
+      stAttempt: document.getElementById("st-attempt"),
+      stTime: document.getElementById("st-time"),
+      historyBar: document.getElementById("history-bar"),
+      feedbackBar: document.getElementById("feedback-bar"),
+      feedbackText: document.getElementById("feedback-text"),
+      modelBtns: Array.from(document.querySelectorAll(".model-btn")),
+      actionBtns: Array.from(document.querySelectorAll("[data-endpoint]")),
+    };
+
+    let lastHistoryKey = "";
+
+    function renderHistory(history, maxAttempts, status) {
+      const safeMax = Math.max(1, Number(maxAttempts) || 10);
+      const safeHistory = Array.isArray(history) ? history : [];
+      const key = `${safeMax}|${status}|${safeHistory.join(",")}`;
+      if (key === lastHistoryKey) return;
+      lastHistoryKey = key;
+
+      els.historyBar.style.gridTemplateColumns = `repeat(${safeMax}, 1fr)`;
+      els.historyBar.innerHTML = "";
+      for (let i = 0; i < safeMax; i++) {
+        const slot = document.createElement("div");
+        slot.className = "slot mono";
+        const res = safeHistory[i];
+        if (res === "success" || res === "ok") {
+          slot.classList.add("success");
+          slot.textContent = "✓";
+        } else if (res === "fail") {
+          slot.classList.add("fail");
+          slot.textContent = "✕";
+        } else if (status === "RUNNING" && i === safeHistory.length) {
+          slot.classList.add("active");
+          slot.textContent = String(i + 1);
+        } else {
+          slot.textContent = String(i + 1);
+        }
+        els.historyBar.appendChild(slot);
+      }
+    }
+
+    function applyState(data) {
+      const model = data.model || "IDLE";
+      const status = String(data.status || "IDLE").toUpperCase();
+      const attempt = Number(data.attempt) || 0;
+      const maxAttempts = Number(data.max_attempts) || 10;
+      const successCount = Number(data.success_count) || 0;
+      const elapsed = Number(data.elapsed_sec) || 0;
+      const fps = Number(data.fps) || 0;
+
+      els.stModel.textContent = model;
+      els.stStatus.textContent = status;
+      els.stAttempt.textContent = `${attempt} / ${maxAttempts} (${successCount})`;
+      els.stTime.textContent = `${elapsed.toFixed(1)}s · ${fps.toFixed(1)}`;
+
+      els.modelBtns.forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.model === model);
+      });
+
+      renderHistory(data.history, maxAttempts, status);
+    }
+
+    function setConnection(online) {
+      els.connPill.classList.toggle("online", online);
+      els.connPill.classList.toggle("offline", !online);
+      els.connText.textContent = online ? "ONLINE" : "OFFLINE";
+    }
+
+    async function sendControl(endpoint, bodyObj) {
+      try {
+        const opts = {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+        };
+        if (bodyObj !== undefined) {
+          opts.body = JSON.stringify(bodyObj);
+        }
+        const res = await fetch(`${API_BASE}${endpoint}`, opts);
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || `HTTP ${res.status}`);
+        }
+        els.feedbackBar.classList.remove("error");
+        els.feedbackText.textContent = data.feedback || "Команда выполнена";
+        if (data.state) {
+          setConnection(true);
+          applyState(data.state);
+        }
+      } catch (err) {
+        els.feedbackBar.classList.add("error");
+        els.feedbackText.textContent = `Ошибка: ${err.message}`;
+      }
+    }
+
+    async function pollStatus() {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 1200);
+      try {
+        const res = await fetch(`${API_BASE}/status`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        setConnection(true);
+        applyState(data);
+        if (els.feedbackText.textContent === "Ожидание подключения к серверу...") {
+          els.feedbackText.textContent = data.message || "Подключено";
+        }
+      } catch (_) {
+        setConnection(false);
+        els.stStatus.textContent = "OFFLINE";
+      } finally {
+        clearTimeout(timeout);
+        setTimeout(pollStatus, POLL_MS);
+      }
+    }
+
+    els.modelBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        sendControl("/control/model", { model: btn.dataset.model });
+      });
+    });
+
+    els.actionBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const body = btn.dataset.body ? JSON.parse(btn.dataset.body) : undefined;
+        sendControl(btn.dataset.endpoint, body);
+      });
+    });
+
+    els.apiLabel.textContent = API_BASE;
+    renderHistory([], 10, "IDLE");
+    pollStatus();
+  </script>
+</body>
+</html>

@@ -23,11 +23,19 @@ python ui/mock_server.py
 3. Если бэкенд поднят на другом хосте/порту, передай адрес через query-параметр `?api=...`:
    - `ui/index.html?api=http://192.168.1.50:8000`
 
-## Ожидаемый API-контракт (`GET`)
+## Ожидаемый API-контракт (`GET` и `POST`)
 
 - `GET /status` — JSON с полями `model`, `status`, `attempt`, `max_attempts`, `success_count`, `history`, `fps`, `elapsed_sec`, `message`.
 - `GET /video/wrist` — MJPEG-поток с камеры на клешне (`640×480`).
 - `GET /video/overview` — MJPEG-поток с обзорной камеры (`640×480`).
+- `POST /control/*` — управление стендом из [ui/control.html](control.html) (`/control/model`, `/control/start`, `/control/result`, `/control/home`, `/control/stop`, `/control/cameras`, `/control/reset`).
+
+## Операторский пульт (`ui/control.html`)
+
+По умолчанию [ui/index.html](index.html) остаётся *read-only* витриной для жюри. Для смены модели (`IDLE` / `SmolVLA` / `ACT`) и управления попытками из браузера:
+
+- открой `http://localhost:8000/control.html` (или с параметром `?api=http://IP:8000`);
+- также на самой витрине поддерживается скрытый операторский режим `?control=1` (`http://localhost:8000/?control=1`), где клик по бейджу `МОДЕЛЬ` переключает модель на бэкенде.
 
 ## Трекер экспериментов (`ui/logger.html`)
 
