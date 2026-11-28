@@ -5,16 +5,21 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
 import sys
 import threading
 import time
 from typing import Any
+import webbrowser
 
 import cv2
-from fastapi import FastAPI
+from fastapi import Body, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
 import numpy as np
+from pydantic import BaseModel
 import uvicorn
 
 FRAME_WIDTH = 640
@@ -24,6 +29,7 @@ STREAM_INTERVAL_SEC = 1.0 / 30.0
 RECONNECT_DELAY_SEC = 1.5
 JPEG_QUALITY = 80
 MODEL_CYCLE = ("IDLE", "SmolVLA", "ACT")
+UI_DIR = Path(__file__).resolve().parent / "ui"
 
 
 def _build_placeholder_jpeg(title: str, subtitle: str) -> bytes:
@@ -246,6 +252,17 @@ class TelemetryState:
             self._message = f"Выбрана модель: {self._model}"
             return self._message
 
+    def set_model(self, model: str) -> str:
+        """Устанавливает указанную модель из MODEL_CYCLE."""
+        normalized = {name.lower(): name for name in MODEL_CYCLE}.get(model.strip().lower())
+        if normalized is None:
+            allowed = ", ".join(MODEL_CYCLE)
+            raise ValueError(f"Неизвестная модель {model!r}. Допустимые: {allowed}")
+        with self._lock:
+            self._model = normalized
+            self._message = f"Выбрана модель: {self._model}"
+            return self._message
+
     def start_attempt(self) -> str:
         """Запускает новую попытку и сбрасывает таймер."""
         with self._lock:
@@ -295,15 +312,19 @@ class TelemetryState:
             self._message = "Экстренная остановка"
             return self._message
 
-    def toggle_cameras(self) -> tuple[bool, str]:
-        """Переключает флаг освобождения камер."""
+    def set_cameras_released(self, released: bool | None = None) -> tuple[bool, str]:
+        """Устанавливает или переключает флаг освобождения камер."""
         with self._lock:
-            self._cameras_released = not self._cameras_released
+            self._cameras_released = (not self._cameras_released) if released is None else released
             if self._cameras_released:
                 self._message = "Камеры освобождены для lerobot-record"
             else:
                 self._message = "Камеры захвачены сервером телеметрии"
             return self._cameras_released, self._message
+
+    def toggle_cameras(self) -> tuple[bool, str]:
+        """Переключает флаг освобождения камер."""
+        return self.set_cameras_released(None)
 
     def reset_series(self) -> str:
         """Сбрасывает серию из 10 попыток в исходное состояние."""
@@ -358,14 +379,66 @@ async def _mjpeg_stream(
         await asyncio.sleep(STREAM_INTERVAL_SEC)
 
 
+def _install_win_connection_reset_filter() -> None:
+    """Подавляет шумный traceback WinError 10054 в ProactorEventLoop при обрыве клиента."""
+    loop = asyncio.get_running_loop()
+    prev_handler = loop.get_exception_handler()
+
+    def _handler(target_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        exc = context.get("exception")
+        if isinstance(exc, ConnectionResetError) and getattr(exc, "winerror", None) == 10054:
+            return
+        if prev_handler is not None:
+            prev_handler(target_loop, context)
+        else:
+            target_loop.default_exception_handler(context)
+
+    loop.set_exception_handler(_handler)
+
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    _install_win_connection_reset_filter()
+    yield
+
+
+class ModelControlRequest(BaseModel):
+    """Запрос на выбор модели или циклическое переключение."""
+
+    model: str | None = None
+
+
+class ResultControlRequest(BaseModel):
+    """Запрос на фиксацию результата попытки."""
+
+    success: bool
+
+
+class CamerasControlRequest(BaseModel):
+    """Запрос на захват или освобождение камер."""
+
+    released: bool | None = None
+
+
+def _build_status_snapshot(
+    state: TelemetryState,
+    wrist_cam: CameraWorker,
+    overview_cam: CameraWorker,
+) -> dict[str, Any]:
+    """Собирает текущий снимок состояния с усреднённым FPS активных камер."""
+    active_fps = [fps for fps in (wrist_cam.get_fps(), overview_cam.get_fps()) if fps > 0.0]
+    avg_fps = sum(active_fps) / len(active_fps) if active_fps else 0.0
+    return state.snapshot(fps=avg_fps)
+
+
 def create_app(
     state: TelemetryState,
     wrist_cam: CameraWorker,
     overview_cam: CameraWorker,
     stop_event: threading.Event,
 ) -> FastAPI:
-    """Создаёт FastAPI-приложение с CORS, телеметрией и MJPEG-стримами."""
-    app = FastAPI(title="LeRobot SO-ARM101 Telemetry Server")
+    """Создаёт FastAPI-приложение с CORS, телеметрией, управлением, MJPEG-стримами и статикой UI."""
+    app = FastAPI(title="LeRobot SO-ARM101 Telemetry Server", lifespan=_app_lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -373,11 +446,55 @@ def create_app(
         allow_headers=["*"],
     )
 
+    def _control_payload(feedback: str) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "feedback": feedback,
+            "state": _build_status_snapshot(state, wrist_cam, overview_cam),
+        }
+
     @app.get("/status")
     def get_status() -> dict[str, Any]:
-        active_fps = [fps for fps in (wrist_cam.get_fps(), overview_cam.get_fps()) if fps > 0.0]
-        avg_fps = sum(active_fps) / len(active_fps) if active_fps else 0.0
-        return state.snapshot(fps=avg_fps)
+        return _build_status_snapshot(state, wrist_cam, overview_cam)
+
+    @app.post("/control/model")
+    def control_model(payload: ModelControlRequest | None = Body(default=None)) -> dict[str, Any]:
+        if payload is not None and payload.model is not None:
+            try:
+                feedback = state.set_model(payload.model)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            feedback = state.cycle_model()
+        return _control_payload(feedback)
+
+    @app.post("/control/start")
+    def control_start() -> dict[str, Any]:
+        return _control_payload(state.start_attempt())
+
+    @app.post("/control/result")
+    def control_result(payload: ResultControlRequest) -> dict[str, Any]:
+        return _control_payload(state.record_result(success=payload.success))
+
+    @app.post("/control/home")
+    def control_home() -> dict[str, Any]:
+        return _control_payload(state.set_home())
+
+    @app.post("/control/stop")
+    def control_stop() -> dict[str, Any]:
+        return _control_payload(state.emergency_stop())
+
+    @app.post("/control/cameras")
+    def control_cameras(payload: CamerasControlRequest | None = Body(default=None)) -> dict[str, Any]:
+        target_released = None if payload is None else payload.released
+        released, feedback = state.set_cameras_released(target_released)
+        wrist_cam.set_released(released)
+        overview_cam.set_released(released)
+        return _control_payload(feedback)
+
+    @app.post("/control/reset")
+    def control_reset() -> dict[str, Any]:
+        return _control_payload(state.reset_series())
 
     @app.get("/video/wrist")
     def stream_wrist() -> StreamingResponse:
@@ -393,7 +510,17 @@ def create_app(
             media_type="multipart/x-mixed-replace; boundary=frame",
         )
 
+    if UI_DIR.is_dir():
+        app.mount("/", StaticFiles(directory=UI_DIR, html=True), name="ui")
+
     return app
+
+
+def _build_ui_url(host: str, port: int) -> str:
+    """Возвращает локальный URL для открытия дашборда в браузере."""
+    browser_host = "localhost" if host in ("0.0.0.0", "::", "") else host
+    base = f"http://{browser_host}:{port}"
+    return f"{base}/" if port == 8000 else f"{base}/?api={base}"
 
 
 def _print_console_menu(
@@ -404,13 +531,11 @@ def _print_console_menu(
     port: int,
     last_feedback: str,
 ) -> None:
-    active_fps = [fps for fps in (wrist_cam.get_fps(), overview_cam.get_fps()) if fps > 0.0]
-    avg_fps = sum(active_fps) / len(active_fps) if active_fps else 0.0
-    snap = state.snapshot(fps=avg_fps)
+    snap = _build_status_snapshot(state, wrist_cam, overview_cam)
     cam_state = "ОСВОБОЖДЕНЫ (lerobot-record)" if state.cameras_released() else "ЗАХВАЧЕНЫ"
 
     print("\n" + "=" * 64)
-    print(f"LeRobot SO-ARM101 Telemetry | http://{host}:{port}")
+    print(f"LeRobot SO-ARM101 Telemetry | UI: {_build_ui_url(host, port)}")
     print(
         f"Модель: {snap['model']} | Статус: {snap['status']} | "
         f"Попытка: {snap['attempt']}/{snap['max_attempts']} | "
@@ -505,7 +630,28 @@ def _parse_args() -> argparse.Namespace:
         default=1,
         help="Индекс внешней обзорной камеры (по умолчанию 1)",
     )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Не открывать веб-дашборд автоматически в браузере",
+    )
     return parser.parse_args()
+
+
+def _open_ui_when_ready(
+    server: uvicorn.Server,
+    server_thread: threading.Thread,
+    stop_event: threading.Event,
+    url: str,
+) -> None:
+    """Дожидается старта uvicorn (до 3 с) и открывает UI в браузере."""
+    deadline = time.monotonic() + 3.0
+    while not server.started and server_thread.is_alive() and not stop_event.is_set():
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(0.05)
+    if server.started and not stop_event.is_set():
+        webbrowser.open(url)
 
 
 def main() -> None:
@@ -538,6 +684,13 @@ def main() -> None:
         wrist_cam.start()
         overview_cam.start()
         server_thread.start()
+        if UI_DIR.is_dir() and not args.no_browser:
+            _open_ui_when_ready(
+                server,
+                server_thread,
+                stop_event,
+                _build_ui_url(args.host, args.port),
+            )
         _run_console(state, wrist_cam, overview_cam, stop_event, args.host, args.port)
     except KeyboardInterrupt:
         print("\nПолучен сигнал прерывания (Ctrl+C). Остановка...")
