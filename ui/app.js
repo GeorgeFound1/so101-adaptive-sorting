@@ -1,5 +1,6 @@
 const params = new URLSearchParams(window.location.search);
 const API_BASE = (params.get("api") || "http://localhost:8000").replace(/\/$/, "");
+const ALLOW_CONTROL = params.get("control") === "1";
 const POLL_MS = 300;
 
 const els = {
@@ -159,6 +160,22 @@ async function pollStatus() {
     clearTimeout(timeout);
     setTimeout(pollStatus, POLL_MS);
   }
+}
+
+// Скрытый операторский режим (?control=1): клик по бейджу модели переключает модель на бэкенде
+if (ALLOW_CONTROL) {
+  els.modelPill.style.cursor = "pointer";
+  els.modelPill.title = "Нажми, чтобы переключить модель на бэкенде (POST /control/model)";
+  els.modelPill.addEventListener("click", async () => {
+    try {
+      const res = await fetch(`${API_BASE}/control/model`, { method: "POST" });
+      if (!res.ok) return;
+      const payload = await res.json();
+      if (payload.state) updateUI(payload.state);
+    } catch (_) {
+      // Игнорируем, если бэкенд временно недоступен
+    }
+  });
 }
 
 // Старт

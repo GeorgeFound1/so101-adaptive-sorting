@@ -188,13 +188,99 @@ class MockHandler(BaseHTTPRequestHandler):
 
     def _send_cors(self):
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "*")
+
+    def _send_json(self, code: int, payload_obj: dict):
+        payload = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self._send_cors()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
     def do_OPTIONS(self):
         self.send_response(204)
         self._send_cors()
         self.end_headers()
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        length = int(self.headers.get("Content-Length") or 0)
+        raw_body = self.rfile.read(length) if length > 0 else b""
+        body = {}
+        if raw_body:
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+            except json.JSONDecodeError:
+                self._send_json(400, {"detail": "Invalid JSON"})
+                return
+
+        models = ("IDLE", "SmolVLA", "ACT")
+        with state_lock:
+            if path == "/control/model":
+                req_model = body.get("model") if isinstance(body, dict) else None
+                if req_model is not None:
+                    matched = next((m for m in models if m.lower() == str(req_model).strip().lower()), None)
+                    if not matched:
+                        self._send_json(400, {"detail": f"Unknown model: {req_model}"})
+                        return
+                    state["model"] = matched
+                else:
+                    cur = state["model"] if state["model"] in models else "IDLE"
+                    state["model"] = models[(models.index(cur) + 1) % len(models)]
+                feedback = f"Выбрана модель: {state['model']}"
+                state["message"] = feedback
+            elif path == "/control/start":
+                if state["attempt"] < state["max_attempts"]:
+                    state["attempt"] += 1
+                    state["status"] = "RUNNING"
+                    state["elapsed_sec"] = 0.0
+                    feedback = f"Попытка {state['attempt']}/{state['max_attempts']} запущена ({state['model']})"
+                else:
+                    feedback = "Достигнут лимит попыток"
+                state["message"] = feedback
+            elif path == "/control/result":
+                success = bool(body.get("success")) if isinstance(body, dict) else False
+                if len(state["history"]) < state["max_attempts"]:
+                    state["history"].append("success" if success else "fail")
+                    state["success_count"] = state["history"].count("success")
+                    state["status"] = "SUCCESS" if success else "FAIL"
+                    feedback = f"Попытка {len(state['history'])}/{state['max_attempts']}: {'успех' if success else 'провал'}"
+                else:
+                    feedback = "История уже заполнена"
+                state["message"] = feedback
+            elif path == "/control/home":
+                state["status"] = "HOME"
+                feedback = "Робот в позе HOME"
+                state["message"] = feedback
+            elif path == "/control/stop":
+                state["status"] = "STOPPED"
+                feedback = "Экстренная остановка"
+                state["message"] = feedback
+            elif path == "/control/cameras":
+                is_rec = state["status"] == "RECORDING"
+                target = body.get("released") if isinstance(body, dict) and "released" in body else (not is_rec)
+                state["status"] = "RECORDING" if target else "IDLE"
+                feedback = "Камеры освобождены для lerobot-record" if target else "Камеры захвачены сервером телеметрии"
+                state["message"] = feedback
+            elif path == "/control/reset":
+                state["status"] = "IDLE"
+                state["attempt"] = 0
+                state["success_count"] = 0
+                state["history"] = []
+                state["elapsed_sec"] = 0.0
+                feedback = "Серия из 10 попыток сброшена"
+                state["message"] = feedback
+            else:
+                self._send_json(404, {"detail": "Not found"})
+                return
+
+            snapshot = dict(state)
+            snapshot["history"] = list(state["history"])
+
+        self._send_json(200, {"ok": True, "feedback": feedback, "state": snapshot})
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -244,6 +330,7 @@ class MockHandler(BaseHTTPRequestHandler):
         file_map = {
             "/": ("index.html", "text/html; charset=utf-8"),
             "/index.html": ("index.html", "text/html; charset=utf-8"),
+            "/control.html": ("control.html", "text/html; charset=utf-8"),
             "/logger.html": ("logger.html", "text/html; charset=utf-8"),
             "/style.css": ("style.css", "text/css; charset=utf-8"),
             "/app.js": ("app.js", "application/javascript; charset=utf-8"),
