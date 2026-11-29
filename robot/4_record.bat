@@ -14,7 +14,7 @@ lerobot-record ^
   --display_data=true ^
   --dataset.repo_id=%HF_ORG%/%DATASET_NAME% ^
   --dataset.root=C:\lerobot_data\%DATASET_NAME% ^
-  --dataset.num_episodes=20 ^
+  --dataset.num_episodes=10 ^
   --dataset.episode_time_s=20 ^
   --dataset.reset_time_s=5 ^
   --dataset.streaming_encoding=true ^
