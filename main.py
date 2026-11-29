@@ -7,12 +7,12 @@ import asyncio
 from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+import dataclasses
+import inspect
+import json
 import math
 import os
 from pathlib import Path
-import shutil
-import signal
-import subprocess
 import sys
 import threading
 import time
@@ -46,11 +46,16 @@ SERVO_JOINTS = (
 )
 SERVO_HISTORY_LEN = 120
 SERVO_POLL_INTERVAL_SEC = 0.15
+DEFAULT_WRIST_CAM = 3
+DEFAULT_OVERVIEW_CAM = 2
 DEFAULT_ROBOT_ID = "so101_follower_main"
-DEFAULT_ACT_POLICY = "ridemaur/TeamGeorge-ACT-30k"
+DEFAULT_ACT_POLICY = "ridemaur/TeamGeorge-act-step-20000"
 DEFAULT_POLICY_DEVICE = "cpu"
 DEFAULT_TASK = "Put the tea bag into the mug"
-DEFAULT_EPISODE_TIME_SEC = 30
+DEFAULT_EPISODE_TIME_SEC = 60
+DEFAULT_NUM_READ_RETRIES = 5
+MAX_PARK_SPEED_DEG_PER_SEC = 25.0
+PARK_STEP_HZ = 30.0
 
 
 def _build_placeholder_jpeg(title: str, subtitle: str) -> bytes:
@@ -105,14 +110,17 @@ class CameraWorker:
         self.index = index
         self._stop_event = stop_event
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._camera_closed_event = threading.Event()
         self._camera_closed_event.set()
         self._released = False
+        self._external_mode = False
+        self._pending_external_frame: tuple[np.ndarray, bool] | None = None
         self._fps = 0.0
         self._no_signal_jpeg = _build_placeholder_jpeg("NO SIGNAL", f"{name} (index {index})")
         self._released_jpeg = _build_placeholder_jpeg(
-            "CAMERA RELEASED (RECORDING)",
-            f"{name} freed for lerobot-record",
+            "CAMERA RELEASED",
+            f"{name} freed for external process",
         )
         self._latest_jpeg = self._no_signal_jpeg
         self._thread = threading.Thread(
@@ -127,21 +135,47 @@ class CameraWorker:
 
     def set_released(self, released: bool) -> None:
         """Переключает режим освобождения камеры для внешнего процесса."""
-        with self._lock:
+        with self._cond:
+            was_parked = self._released or self._external_mode
             self._released = released
+            self._pending_external_frame = None
             if released:
                 self._fps = 0.0
                 self._latest_jpeg = self._released_jpeg
-            else:
+                if self._thread.is_alive() and not was_parked:
+                    self._camera_closed_event.clear()
+            elif not self._external_mode:
                 self._latest_jpeg = self._no_signal_jpeg
+            self._cond.notify_all()
+
+    def set_external_mode(self, enabled: bool) -> None:
+        """Переключает камеру в режим приёма кадров от встроенного раннера lerobot."""
+        with self._cond:
+            was_parked = self._released or self._external_mode
+            self._external_mode = enabled
+            self._pending_external_frame = None
+            if enabled:
+                if self._thread.is_alive() and not was_parked:
+                    self._camera_closed_event.clear()
+            elif not self._released:
+                self._fps = 0.0
+            self._cond.notify_all()
+
+    def submit_external_frame(self, frame: np.ndarray, is_rgb: bool = True) -> None:
+        """Передаёт последний кадр из цикла инференса без блокировки управляющего потока."""
+        with self._cond:
+            if not self._external_mode or self._released:
+                return
+            self._pending_external_frame = (frame, is_rgb)
+            self._cond.notify_all()
 
     def is_released(self) -> bool:
-        """Возвращает True, если камера освобождена для lerobot-record."""
+        """Возвращает True, если камера освобождена вручную."""
         with self._lock:
             return self._released
 
     def wait_released(self, timeout: float = 2.0) -> bool:
-        """Ожидает фактического закрытия cv2.VideoCapture перед запуском lerobot."""
+        """Ожидает фактического закрытия cv2.VideoCapture перед подключением SOFollower."""
         return self._camera_closed_event.wait(timeout=timeout)
 
     def get_latest_jpeg(self) -> bytes:
@@ -156,6 +190,8 @@ class CameraWorker:
 
     def stop(self, timeout: float = 2.0) -> None:
         """Ожидает завершения потока камеры."""
+        with self._cond:
+            self._cond.notify_all()
         if self._thread.is_alive():
             self._thread.join(timeout=timeout)
 
@@ -176,6 +212,50 @@ class CameraWorker:
             cap.release()
         self._camera_closed_event.set()
 
+    def _wait_interruptible(self, delay: float) -> None:
+        deadline = time.monotonic() + delay
+        with self._cond:
+            while not self._stop_event.is_set() and not self._released and not self._external_mode:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                self._cond.wait(timeout=min(remaining, 0.1))
+
+    def _encode_and_store_frame(
+        self,
+        frame: np.ndarray,
+        is_rgb: bool,
+        last_frame_ts: float | None,
+        ema_fps: float,
+    ) -> tuple[float | None, float]:
+        if is_rgb and frame.ndim == 3 and frame.shape[2] == 3:
+            frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+        if frame.shape[1] != FRAME_WIDTH or frame.shape[0] != FRAME_HEIGHT:
+            frame = cv2.resize(frame, (FRAME_WIDTH, FRAME_HEIGHT), interpolation=cv2.INTER_AREA)
+
+        encoded_ok, encoded = cv2.imencode(
+            ".jpg",
+            frame,
+            [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY],
+        )
+        if not encoded_ok:
+            return last_frame_ts, ema_fps
+
+        now = time.monotonic()
+        if last_frame_ts is not None:
+            dt = now - last_frame_ts
+            if dt > 0.0:
+                inst_fps = 1.0 / dt
+                ema_fps = inst_fps if ema_fps == 0.0 else (0.8 * ema_fps + 0.2 * inst_fps)
+        last_frame_ts = now
+
+        jpeg_bytes = encoded.tobytes()
+        with self._lock:
+            if not self._released:
+                self._latest_jpeg = jpeg_bytes
+                self._fps = round(ema_fps, 1)
+        return last_frame_ts, ema_fps
+
     def _capture_loop(self) -> None:
         cap: cv2.VideoCapture | None = None
         last_frame_ts: float | None = None
@@ -183,13 +263,51 @@ class CameraWorker:
 
         try:
             while not self._stop_event.is_set():
-                if self.is_released():
+                with self._cond:
+                    released = self._released
+                    external_mode = self._external_mode
+
+                if released:
                     if cap is not None:
                         self._release_capture(cap)
                         cap = None
                         last_frame_ts = None
                         ema_fps = 0.0
-                    self._stop_event.wait(0.1)
+                    else:
+                        self._camera_closed_event.set()
+                    with self._cond:
+                        if self._released and not self._stop_event.is_set():
+                            self._cond.wait(timeout=0.1)
+                    continue
+
+                if external_mode:
+                    if cap is not None:
+                        self._release_capture(cap)
+                        cap = None
+                        last_frame_ts = None
+                        ema_fps = 0.0
+                    else:
+                        self._camera_closed_event.set()
+                    pending: tuple[np.ndarray, bool] | None = None
+                    with self._cond:
+                        if (
+                            self._external_mode
+                            and not self._released
+                            and not self._stop_event.is_set()
+                            and self._pending_external_frame is None
+                        ):
+                            self._cond.wait(timeout=0.1)
+                        if self._pending_external_frame is not None:
+                            pending = self._pending_external_frame
+                            self._pending_external_frame = None
+                    if pending is not None:
+                        ext_frame, is_rgb = pending
+                        last_frame_ts, ema_fps = self._encode_and_store_frame(
+                            ext_frame,
+                            is_rgb=is_rgb,
+                            last_frame_ts=last_frame_ts,
+                            ema_fps=ema_fps,
+                        )
                     continue
 
                 if cap is None or not cap.isOpened():
@@ -202,8 +320,9 @@ class CameraWorker:
                         ema_fps = 0.0
                         with self._lock:
                             self._fps = 0.0
-                            self._latest_jpeg = self._no_signal_jpeg
-                        self._stop_event.wait(RECONNECT_DELAY_SEC)
+                            if not self._released and not self._external_mode:
+                                self._latest_jpeg = self._no_signal_jpeg
+                        self._wait_interruptible(RECONNECT_DELAY_SEC)
                         continue
 
                 if self._stop_event.is_set():
@@ -217,35 +336,17 @@ class CameraWorker:
                     ema_fps = 0.0
                     with self._lock:
                         self._fps = 0.0
-                        if not self._released:
+                        if not self._released and not self._external_mode:
                             self._latest_jpeg = self._no_signal_jpeg
-                    self._stop_event.wait(RECONNECT_DELAY_SEC)
+                    self._wait_interruptible(RECONNECT_DELAY_SEC)
                     continue
 
-                if frame.shape[1] != FRAME_WIDTH or frame.shape[0] != FRAME_HEIGHT:
-                    frame = cv2.resize(frame, (FRAME_WIDTH, FRAME_HEIGHT), interpolation=cv2.INTER_AREA)
-
-                encoded_ok, encoded = cv2.imencode(
-                    ".jpg",
+                last_frame_ts, ema_fps = self._encode_and_store_frame(
                     frame,
-                    [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY],
+                    is_rgb=False,
+                    last_frame_ts=last_frame_ts,
+                    ema_fps=ema_fps,
                 )
-                if not encoded_ok:
-                    continue
-
-                now = time.monotonic()
-                if last_frame_ts is not None:
-                    dt = now - last_frame_ts
-                    if dt > 0.0:
-                        inst_fps = 1.0 / dt
-                        ema_fps = inst_fps if ema_fps == 0.0 else (0.8 * ema_fps + 0.2 * inst_fps)
-                last_frame_ts = now
-
-                jpeg_bytes = encoded.tobytes()
-                with self._lock:
-                    if not self._released:
-                        self._latest_jpeg = jpeg_bytes
-                        self._fps = round(ema_fps, 1)
         finally:
             self._release_capture(cap)
             with self._lock:
@@ -346,7 +447,7 @@ class TelemetryState:
         with self._lock:
             self._cameras_released = (not self._cameras_released) if released is None else released
             if self._cameras_released:
-                self._message = "Камеры освобождены для lerobot-record"
+                self._message = "Камеры освобождены для внешнего процесса"
             else:
                 self._message = "Камеры захвачены сервером телеметрии"
             return self._cameras_released, self._message
@@ -421,6 +522,13 @@ class TelemetryState:
         with self._lock:
             self._freeze_elapsed_locked()
 
+    def restart_timer(self) -> None:
+        """Перезапускает отсчёт времени активной попытки (после загрузки модели)."""
+        with self._lock:
+            if self._status == "RUNNING":
+                self._elapsed_sec = 0.0
+                self._run_started_at = time.monotonic()
+
 
 def _normalize_servo_dict(raw: dict[str, Any] | None) -> dict[str, float]:
     """Приводит ключи словаря серв (с суффиксом .pos или без) к каноническим именам."""
@@ -487,8 +595,189 @@ class ServoTelemetryStore:
             }
 
 
+def _build_so_follower_config(
+    config_cls: Any,
+    *,
+    port: str,
+    robot_id: str,
+    cameras: dict[str, Any] | None = None,
+    num_read_retries: int = DEFAULT_NUM_READ_RETRIES,
+    max_relative_target: float | None = None,
+    disable_torque_on_disconnect: bool = True,
+) -> Any:
+    """Создаёт SOFollowerRobotConfig, передавая только поддерживаемые текущей версией lerobot поля."""
+    kwargs: dict[str, Any] = {
+        "port": port,
+        "id": robot_id,
+        "use_degrees": True,
+    }
+    if cameras is not None:
+        kwargs["cameras"] = cameras
+    field_names = {f.name for f in dataclasses.fields(config_cls)} if dataclasses.is_dataclass(config_cls) else set()
+    if "num_read_retries" in field_names:
+        kwargs["num_read_retries"] = max(0, int(num_read_retries))
+    if "max_relative_target" in field_names and max_relative_target is not None:
+        kwargs["max_relative_target"] = max_relative_target
+    if "disable_torque_on_disconnect" in field_names:
+        kwargs["disable_torque_on_disconnect"] = disable_torque_on_disconnect
+    return config_cls(**kwargs)
+
+
+def _extract_joint_action_pose(obs: dict[str, Any] | None) -> dict[str, float]:
+    """Извлекает словарь углов `<joint>.pos` из наблюдения SOFollower."""
+    if not obs:
+        return {}
+    pose: dict[str, float] = {}
+    for joint in SERVO_JOINTS:
+        key = f"{joint}.pos"
+        val = obs.get(key)
+        if val is None:
+            val = obs.get(joint)
+        if isinstance(val, (int, float)):
+            pose[key] = float(val)
+    return pose
+
+
+def _parse_home_pose_arg(raw: str) -> dict[str, float] | None:
+    """Разбирает --home-pose из JSON-словаря или 6 чисел через запятую."""
+    text = raw.strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON для --home-pose должен быть объектом")
+        pose: dict[str, float] = {}
+        for k, v in parsed.items():
+            joint = k[:-4] if k.endswith(".pos") else k
+            if joint in SERVO_JOINTS:
+                pose[f"{joint}.pos"] = float(v)
+        if len(pose) != len(SERVO_JOINTS):
+            raise ValueError("В --home-pose должны быть заданы все 6 суставов")
+        return pose
+
+    parts = [p.strip() for p in text.split(",") if p.strip()]
+    if len(parts) != len(SERVO_JOINTS):
+        raise ValueError(f"--home-pose ожидает {len(SERVO_JOINTS)} углов через запятую или JSON")
+    return {f"{joint}.pos": float(val) for joint, val in zip(SERVO_JOINTS, parts)}
+
+
+def _smooth_move_robot(
+    robot: Any,
+    target_pose: dict[str, float],
+    stop_check: Any,
+    max_deg_per_sec: float = MAX_PARK_SPEED_DEG_PER_SEC,
+) -> None:
+    """Плавно переводит манипулятор к target_pose по косинусному профилю без резких скачков."""
+    obs = robot.get_observation()
+    current = _extract_joint_action_pose(obs)
+    if not current or not target_pose:
+        return
+    common_keys = [k for k in target_pose if k in current]
+    if not common_keys:
+        return
+
+    max_delta = max(abs(target_pose[k] - current[k]) for k in common_keys)
+    if max_delta < 0.5:
+        robot.send_action({k: target_pose[k] for k in common_keys})
+        return
+
+    duration = max(0.3, max_delta / max(1.0, max_deg_per_sec))
+    steps = max(1, int(math.ceil(duration * PARK_STEP_HZ)))
+    step_dt = 1.0 / PARK_STEP_HZ
+    for step in range(1, steps + 1):
+        if stop_check():
+            break
+        alpha = 0.5 * (1.0 - math.cos(math.pi * step / steps))
+        cmd = {k: current[k] + (target_pose[k] - current[k]) * alpha for k in common_keys}
+        robot.send_action(cmd)
+        time.sleep(step_dt)
+
+
+def _safe_sync_read_robot(robot: Any, reg: str) -> dict[str, float]:
+    """Безопасно считывает регистр шины сервоприводов STS3215."""
+    if not hasattr(robot, "bus") or not hasattr(robot.bus, "sync_read"):
+        return {}
+    try:
+        raw = robot.bus.sync_read(reg)
+    except Exception:
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _disconnect_robot_safe(robot: Any) -> None:
+    """Безопасно отключает SOFollower, подавляя ошибки закрытия."""
+    if robot is not None:
+        try:
+            robot.disconnect()
+        except Exception:
+            pass
+
+
+class _LeRobotAPI:
+    """Контейнер лениво импортируемых компонентов публичного Python API lerobot."""
+
+    def __init__(self) -> None:
+        import torch
+        from lerobot.cameras.configs import ColorMode
+        try:
+            from lerobot.cameras.opencv import OpenCVCameraConfig
+        except ImportError:
+            from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig
+        from lerobot.configs.policies import PreTrainedConfig
+        from lerobot.policies.factory import get_policy_class, make_pre_post_processors
+        from lerobot.policies.utils import make_robot_action
+        from lerobot.robots.so_follower import SOFollower, SOFollowerRobotConfig
+
+        try:
+            from lerobot.datasets.utils import hw_to_dataset_features
+        except ImportError:
+            from lerobot.utils.feature_utils import hw_to_dataset_features
+
+        try:
+            from lerobot.utils.feature_utils import build_dataset_frame
+        except ImportError:
+            from lerobot.datasets.utils import build_dataset_frame
+
+        try:
+            from lerobot.utils.constants import OBS_STR
+        except ImportError:
+            OBS_STR = "observation"
+
+        try:
+            from lerobot.utils.control_utils import predict_action
+        except ImportError:
+            from lerobot.common.robot_devices.control_utils import predict_action
+
+        try:
+            from lerobot.utils.robot_utils import precise_sleep
+        except ImportError:
+            precise_sleep = time.sleep
+
+        try:
+            from lerobot.utils.utils import get_safe_torch_device
+        except ImportError:
+            get_safe_torch_device = None
+
+        self.torch = torch
+        self.ColorMode = ColorMode
+        self.OpenCVCameraConfig = OpenCVCameraConfig
+        self.PreTrainedConfig = PreTrainedConfig
+        self.get_policy_class = get_policy_class
+        self.make_pre_post_processors = make_pre_post_processors
+        self.make_robot_action = make_robot_action
+        self.SOFollower = SOFollower
+        self.SOFollowerRobotConfig = SOFollowerRobotConfig
+        self.hw_to_dataset_features = hw_to_dataset_features
+        self.build_dataset_frame = build_dataset_frame
+        self.OBS_STR = OBS_STR
+        self.predict_action = predict_action
+        self.precise_sleep = precise_sleep
+        self.get_safe_torch_device = get_safe_torch_device
+
+
 class ServoMonitor:
-    """Фоновый опрос SOFollower при простое с автоматическим освобождением COM-порта для lerobot-record."""
+    """Фоновый опрос SOFollower при простое с передачей COM-порта раннеру инференса."""
 
     def __init__(
         self,
@@ -498,6 +787,8 @@ class ServoMonitor:
         robot_id: str,
         mock_servos: bool = False,
         enabled: bool = True,
+        num_read_retries: int = DEFAULT_NUM_READ_RETRIES,
+        disable_torque_on_idle: bool = True,
     ) -> None:
         self._store = store
         self._stop_event = stop_event
@@ -505,11 +796,25 @@ class ServoMonitor:
         self._robot_id = robot_id.strip() or DEFAULT_ROBOT_ID
         self._mock_servos = mock_servos
         self._enabled = enabled and (mock_servos or bool(self._robot_port))
+        self._num_read_retries = max(0, int(num_read_retries))
+        self._disable_torque_on_idle = disable_torque_on_idle
         self._paused = False
-        self._pause_lock = threading.Lock()
+        self._pause_cond = threading.Condition()
         self._port_free_event = threading.Event()
         self._port_free_event.set()
+        self._latest_pose_lock = threading.Lock()
+        self._latest_pose: dict[str, float] = {}
         self._thread = threading.Thread(target=self._run_loop, name="servo-monitor", daemon=True)
+
+    @property
+    def store(self) -> ServoTelemetryStore:
+        """Возвращает хранилище телеметрии сервоприводов."""
+        return self._store
+
+    def latest_pose(self) -> dict[str, float]:
+        """Возвращает последнюю считанную позу (<joint>.pos) из простоя."""
+        with self._latest_pose_lock:
+            return dict(self._latest_pose)
 
     def start(self) -> None:
         """Запускает поток опроса сервоприводов, если он включён."""
@@ -519,31 +824,43 @@ class ServoMonitor:
         self._store.set_status("mock" if self._mock_servos else "connecting")
         self._thread.start()
 
-    def pause_for_inference(self, timeout: float = 2.5) -> bool:
-        """Приостанавливает опрос и ждёт освобождения COM-порта перед запуском lerobot-record."""
+    def pause_for_inference(self, timeout: float = 3.0) -> bool:
+        """Приостанавливает опрос и ждёт освобождения COM-порта перед подключением раннера."""
         if not self._enabled or self._mock_servos:
             return True
-        with self._pause_lock:
+        with self._pause_cond:
             self._paused = True
-        self._store.set_status("paused_by_inference")
+            self._pause_cond.notify_all()
         return self._port_free_event.wait(timeout=timeout)
 
     def resume_after_inference(self) -> None:
-        """Возобновляет опрос серв после завершения процесса lerobot-record."""
+        """Возобновляет опрос серв после завершения инференса."""
         if not self._enabled or self._mock_servos:
             return
-        with self._pause_lock:
+        with self._pause_cond:
             self._paused = False
+            self._pause_cond.notify_all()
         self._store.set_status("connecting")
 
     def stop(self, timeout: float = 2.0) -> None:
         """Ожидает завершения потока мониторинга серв."""
+        with self._pause_cond:
+            self._pause_cond.notify_all()
         if self._thread.is_alive():
             self._thread.join(timeout=timeout)
 
     def _is_paused(self) -> bool:
-        with self._pause_lock:
+        with self._pause_cond:
             return self._paused
+
+    def _wait_step(self, delay: float) -> None:
+        deadline = time.monotonic() + delay
+        with self._pause_cond:
+            while not self._stop_event.is_set() and not self._paused:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                self._pause_cond.wait(timeout=min(remaining, 0.1))
 
     def _run_loop(self) -> None:
         if self._mock_servos:
@@ -561,48 +878,60 @@ class ServoMonitor:
             while not self._stop_event.is_set():
                 if self._is_paused():
                     if robot is not None:
-                        self._disconnect_robot(robot)
+                        _disconnect_robot_safe(robot)
                         robot = None
                     self._port_free_event.set()
-                    self._stop_event.wait(0.1)
+                    with self._pause_cond:
+                        if self._paused and not self._stop_event.is_set():
+                            self._pause_cond.wait(timeout=0.1)
                     continue
 
                 if robot is None:
                     try:
                         self._port_free_event.clear()
-                        cfg = SOFollowerRobotConfig(
+                        cfg = _build_so_follower_config(
+                            SOFollowerRobotConfig,
                             port=self._robot_port,
-                            id=self._robot_id,
-                            use_degrees=True,
+                            robot_id=self._robot_id,
+                            num_read_retries=self._num_read_retries,
+                            disable_torque_on_disconnect=True,
                         )
                         robot = SOFollower(cfg)
                         robot.connect(calibrate=False)
-                        if hasattr(robot, "bus") and hasattr(robot.bus, "disable_torque"):
+                        if (
+                            self._disable_torque_on_idle
+                            and hasattr(robot, "bus")
+                            and hasattr(robot.bus, "disable_torque")
+                        ):
                             robot.bus.disable_torque()
                     except Exception as exc:
-                        self._disconnect_robot(robot)
+                        _disconnect_robot_safe(robot)
                         robot = None
                         self._port_free_event.set()
                         self._store.set_status("error", f"COM {self._robot_port}: {exc}")
-                        self._stop_event.wait(1.5)
+                        self._wait_step(1.5)
                         continue
 
                 try:
                     obs = robot.get_observation()
-                    loads = self._safe_sync_read(robot, "Present_Load")
-                    voltages = self._safe_sync_read(robot, "Present_Voltage")
+                    pose = _extract_joint_action_pose(obs)
+                    if pose:
+                        with self._latest_pose_lock:
+                            self._latest_pose = pose
+                    loads = _safe_sync_read_robot(robot, "Present_Load")
+                    voltages = _safe_sync_read_robot(robot, "Present_Voltage")
                     self._store.record_sample(obs, loads=loads, voltages=voltages, status="live")
                 except Exception as exc:
-                    self._disconnect_robot(robot)
+                    _disconnect_robot_safe(robot)
                     robot = None
                     self._port_free_event.set()
                     self._store.set_status("error", f"Ошибка чтения серв: {exc}")
-                    self._stop_event.wait(1.0)
+                    self._wait_step(1.0)
                     continue
 
-                self._stop_event.wait(SERVO_POLL_INTERVAL_SEC)
+                self._wait_step(SERVO_POLL_INTERVAL_SEC)
         finally:
-            self._disconnect_robot(robot)
+            _disconnect_robot_safe(robot)
             self._port_free_event.set()
 
     def _run_mock_loop(self) -> None:
@@ -620,27 +949,9 @@ class ServoMonitor:
             phase += 0.16
             self._stop_event.wait(SERVO_POLL_INTERVAL_SEC)
 
-    @staticmethod
-    def _safe_sync_read(robot: Any, reg: str) -> dict[str, float]:
-        if not hasattr(robot, "bus") or not hasattr(robot.bus, "sync_read"):
-            return {}
-        try:
-            raw = robot.bus.sync_read(reg)
-        except Exception:
-            return {}
-        return raw if isinstance(raw, dict) else {}
-
-    @staticmethod
-    def _disconnect_robot(robot: Any) -> None:
-        if robot is not None:
-            try:
-                robot.disconnect()
-            except Exception:
-                pass
-
 
 class PolicyRunner:
-    """Управляет подпроцессом lerobot-record для запуска ACT / SmolVLA по кнопке Старт."""
+    """Управляет инференсом ACT / SmolVLA через публичный Python API lerobot с живым видео и телеметрией."""
 
     def __init__(
         self,
@@ -660,8 +971,10 @@ class PolicyRunner:
         policy_device: str,
         task: str,
         episode_time: int,
-        display_data: bool,
-        lerobot_bin: str = "",
+        num_read_retries: int = DEFAULT_NUM_READ_RETRIES,
+        max_relative_target: float | None = None,
+        home_pose: dict[str, float] | None = None,
+        park_on_stop: bool = False,
     ) -> None:
         self._state = state
         self._wrist_cam = wrist_cam
@@ -672,24 +985,29 @@ class PolicyRunner:
         self.robot_id = robot_id.strip() or DEFAULT_ROBOT_ID
         self.wrist_cam_idx = wrist_cam_idx
         self.overview_cam_idx = overview_cam_idx
-        self.fps = fps
+        self.fps = max(1, fps)
         self.act_policy = act_policy.strip()
         self.smolvla_policy = smolvla_policy.strip()
         self.policy_device = policy_device.strip() or DEFAULT_POLICY_DEVICE
         self.task = task.strip() or DEFAULT_TASK
         self.episode_time = max(1, episode_time)
-        self.display_data = display_data
-        self.lerobot_bin = lerobot_bin.strip()
+        self.num_read_retries = max(0, int(num_read_retries))
+        self.max_relative_target = max_relative_target
+        self.park_on_stop = park_on_stop
 
         self._lock = threading.Lock()
-        self._proc: subprocess.Popen[str] | None = None
         self._stop_requested = False
-        self._watcher_thread: threading.Thread | None = None
+        self._worker_thread: threading.Thread | None = None
+        self._api_lock = threading.Lock()
+        self._api: _LeRobotAPI | None = None
+        self._policy_cache: dict[tuple[str, str], tuple[Any, Any, Any, Any, Any]] = {}
+        self._home_pose_lock = threading.Lock()
+        self._home_pose: dict[str, float] | None = dict(home_pose) if home_pose else None
 
     def is_running(self) -> bool:
-        """Возвращает True, если сейчас выполняется подпроцесс lerobot-record."""
+        """Возвращает True, если сейчас выполняется поток инференса."""
         with self._lock:
-            return self._proc is not None and self._proc.poll() is None
+            return self._worker_thread is not None and self._worker_thread.is_alive()
 
     def resolve_policy_path(self, model_name: str) -> str:
         """Возвращает путь/repo_id политики для выбранного режима."""
@@ -699,54 +1017,83 @@ class PolicyRunner:
             return self.smolvla_policy
         return ""
 
-    def _resolve_lerobot_bin(self) -> str:
-        if self.lerobot_bin:
-            return self.lerobot_bin
-        exe_dir = Path(sys.executable).resolve().parent
-        for candidate in ("lerobot-record.exe", "lerobot-record"):
-            local_bin = exe_dir / candidate
-            if local_bin.is_file():
-                return str(local_bin)
-        return shutil.which("lerobot-record") or "lerobot-record"
+    def _get_api(self) -> _LeRobotAPI:
+        with self._api_lock:
+            if self._api is None:
+                self._api = _LeRobotAPI()
+            return self._api
 
-    def _release_cameras_for_child(self) -> None:
-        self._state.set_cameras_released(True)
-        self._wrist_cam.set_released(True)
-        self._overview_cam.set_released(True)
-        self._wrist_cam.wait_released(timeout=1.5)
-        self._overview_cam.wait_released(timeout=1.5)
+    def _get_or_load_policy(self, api: _LeRobotAPI, policy_path: str) -> tuple[Any, Any, Any, Any, Any]:
+        cache_key = (policy_path, self.policy_device)
+        with self._api_lock:
+            cached = self._policy_cache.get(cache_key)
+        if cached is not None:
+            return cached
 
-    def _restore_cameras_after_child(self) -> None:
-        self._state.set_cameras_released(False)
-        self._wrist_cam.set_released(False)
-        self._overview_cam.set_released(False)
-
-    def _build_command(self, model_name: str, policy_path: str, attempt: int) -> list[str]:
-        cameras_arg = (
-            f"{{ wrist: {{type: opencv, index_or_path: {self.wrist_cam_idx}, "
-            f"width: {FRAME_WIDTH}, height: {FRAME_HEIGHT}, fps: {self.fps}}}, "
-            f"top: {{type: opencv, index_or_path: {self.overview_cam_idx}, "
-            f"width: {FRAME_WIDTH}, height: {FRAME_HEIGHT}, fps: {self.fps}}} }}"
+        device = (
+            api.get_safe_torch_device(self.policy_device)
+            if api.get_safe_torch_device is not None
+            else api.torch.device(self.policy_device)
         )
-        repo_id = f"local/eval_{model_name.lower()}_{time.strftime('%Y%m%d_%H%M%S')}_{attempt}"
-        return [
-            self._resolve_lerobot_bin(),
-            "--robot.type=so101_follower",
-            f"--robot.port={self.robot_port}",
-            f"--robot.id={self.robot_id}",
-            f"--robot.cameras={cameras_arg}",
-            f"--policy.path={policy_path}",
-            f"--policy.device={self.policy_device}",
-            f"--dataset.repo_id={repo_id}",
-            f"--dataset.single_task={self.task}",
-            f"--dataset.episode_time_s={self.episode_time}",
-            "--dataset.num_episodes=1",
-            "--dataset.push_to_hub=false",
-            f"--display_data={'true' if self.display_data else 'false'}",
-        ]
+        policy_cfg = api.PreTrainedConfig.from_pretrained(policy_path)
+        policy_cfg.device = str(device)
+        policy_cfg.pretrained_path = policy_path
+        policy_cls = api.get_policy_class(policy_cfg.type)
+        policy = policy_cls.from_pretrained(policy_path, config=policy_cfg)
+        policy.eval()
+
+        pp_kwargs: dict[str, Any] = {
+            "policy_cfg": policy_cfg,
+            "pretrained_path": policy_path,
+        }
+        try:
+            sig = inspect.signature(api.make_pre_post_processors)
+            if "preprocessor_overrides" in sig.parameters:
+                pp_kwargs["preprocessor_overrides"] = {
+                    "device_processor": {"device": str(device)},
+                }
+        except (TypeError, ValueError):
+            pass
+        preprocessor, postprocessor = api.make_pre_post_processors(**pp_kwargs)
+
+        bundle = (policy_cfg, policy, preprocessor, postprocessor, device)
+        with self._api_lock:
+            self._policy_cache[cache_key] = bundle
+        return bundle
+
+    def _enter_hardware_streaming_mode(self) -> None:
+        self._servo_monitor.pause_for_inference(timeout=3.0)
+        self._wrist_cam.set_external_mode(True)
+        self._overview_cam.set_external_mode(True)
+        self._wrist_cam.wait_released(timeout=2.0)
+        self._overview_cam.wait_released(timeout=2.0)
+
+    def _leave_hardware_streaming_mode(self) -> None:
+        self._wrist_cam.set_external_mode(False)
+        self._overview_cam.set_external_mode(False)
+        self._servo_monitor.resume_after_inference()
+
+    def _is_stop_requested(self) -> bool:
+        with self._lock:
+            return self._stop_requested or self._stop_event.is_set()
+
+    def _capture_home_pose_if_needed(self, obs: dict[str, Any]) -> None:
+        pose = _extract_joint_action_pose(obs)
+        if not pose:
+            return
+        with self._home_pose_lock:
+            if self._home_pose is None:
+                self._home_pose = pose
+
+    def _get_home_pose(self) -> dict[str, float] | None:
+        with self._home_pose_lock:
+            if self._home_pose is not None:
+                return dict(self._home_pose)
+        idle_pose = self._servo_monitor.latest_pose()
+        return idle_pose if idle_pose else None
 
     def start_episode(self, model_name: str, attempt: int) -> tuple[bool, str]:
-        """Запускает 1 эпизод lerobot-record в фоне, если задан порт робота и политика."""
+        """Запускает 1 эпизод инференса через Python API lerobot, если задан порт и политика."""
         if model_name == "IDLE":
             return False, "ручной таймер (выбрана модель IDLE)"
 
@@ -757,104 +1104,229 @@ class PolicyRunner:
             return False, "не указан --robot-port (ручной таймер без железа)"
 
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
-                return False, "процесс lerobot-record уже запущен"
+            if self._worker_thread is not None and self._worker_thread.is_alive():
+                return False, "инференс уже выполняется"
             self._stop_requested = False
-
-        self._servo_monitor.pause_for_inference(timeout=2.5)
-        self._release_cameras_for_child()
-
-        cmd = self._build_command(model_name, policy_path, attempt)
-        popen_kwargs: dict[str, Any] = {
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.STDOUT,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
-        }
-        if sys.platform == "win32":
-            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-        else:
-            popen_kwargs["start_new_session"] = True
-
-        try:
-            proc = subprocess.Popen(cmd, **popen_kwargs)
-        except OSError as exc:
-            self._restore_cameras_after_child()
-            self._servo_monitor.resume_after_inference()
-            return False, f"не удалось запустить lerobot-record: {exc}"
-
-        with self._lock:
-            self._proc = proc
-            watcher = threading.Thread(
-                target=self._watch_process,
-                args=(proc, model_name, attempt),
-                name=f"lerobot-watch-{attempt}",
+            worker = threading.Thread(
+                target=self._run_episode_worker,
+                args=(model_name, policy_path, attempt),
+                name=f"lerobot-api-{attempt}",
                 daemon=True,
             )
-            self._watcher_thread = watcher
-            watcher.start()
+            self._worker_thread = worker
+            worker.start()
 
-        return True, f"Запущен lerobot-record ({model_name}, {self.robot_port}, {self.policy_device})"
+        return True, f"Старт {model_name} ({self.robot_port}, {self.policy_device})"
 
-    def _watch_process(self, proc: subprocess.Popen[str], model_name: str, attempt: int) -> None:
-        tail_lines: deque[str] = deque(maxlen=25)
+    def _run_episode_worker(self, model_name: str, policy_path: str, attempt: int) -> None:
+        robot: Any = None
+        hardware_taken = False
+        error_text: str | None = None
+
         try:
-            if proc.stdout is not None:
-                try:
-                    for line in proc.stdout:
-                        stripped = line.strip()
-                        if stripped:
-                            tail_lines.append(stripped)
-                finally:
-                    proc.stdout.close()
-            rc = proc.wait()
+            self._state.set_message(f"Попытка {attempt}: загрузка {model_name} ({policy_path})...")
+            api = self._get_api()
+            policy_cfg, policy, preprocessor, postprocessor, device = self._get_or_load_policy(
+                api, policy_path
+            )
+
+            if self._is_stop_requested():
+                return
+
+            self._state.set_message(f"Попытка {attempt}: подключение {self.robot_port} и камер...")
+            self._enter_hardware_streaming_mode()
+            hardware_taken = True
+
+            cameras = {
+                "wrist": api.OpenCVCameraConfig(
+                    index_or_path=self.wrist_cam_idx,
+                    width=FRAME_WIDTH,
+                    height=FRAME_HEIGHT,
+                    fps=self.fps,
+                    color_mode=api.ColorMode.RGB,
+                ),
+                "top": api.OpenCVCameraConfig(
+                    index_or_path=self.overview_cam_idx,
+                    width=FRAME_WIDTH,
+                    height=FRAME_HEIGHT,
+                    fps=self.fps,
+                    color_mode=api.ColorMode.RGB,
+                ),
+            }
+            robot_cfg = _build_so_follower_config(
+                api.SOFollowerRobotConfig,
+                port=self.robot_port,
+                robot_id=self.robot_id,
+                cameras=cameras,
+                num_read_retries=self.num_read_retries,
+                max_relative_target=self.max_relative_target,
+                disable_torque_on_disconnect=True,
+            )
+            robot = api.SOFollower(robot_cfg)
+            robot.connect(calibrate=False)
+
+            action_features = api.hw_to_dataset_features(robot.action_features, "action")
+            obs_features = api.hw_to_dataset_features(robot.observation_features, "observation")
+            dataset_features = {**action_features, **obs_features}
+
+            policy.reset()
+            if hasattr(preprocessor, "reset"):
+                preprocessor.reset()
+            if hasattr(postprocessor, "reset"):
+                postprocessor.reset()
+
+            use_amp = bool(getattr(policy_cfg, "use_amp", False))
+            robot_type = getattr(robot, "robot_type", None) or getattr(robot, "name", "so101_follower")
+            dt = 1.0 / self.fps
+            last_servo_push = 0.0
+            last_diag_push = 0.0
+            cached_loads: dict[str, float] = {}
+            cached_volts: dict[str, float] = {}
+            captured_home = False
+
+            self._state.restart_timer()
+            self._state.set_message(f"Попытка {attempt}/{MAX_ATTEMPTS}: инференс {model_name}")
+            loop_start = time.monotonic()
+
+            while not self._is_stop_requested() and (time.monotonic() - loop_start) < self.episode_time:
+                t0 = time.perf_counter()
+                obs = robot.get_observation()
+
+                if not captured_home:
+                    self._capture_home_pose_if_needed(obs)
+                    captured_home = True
+
+                wrist_frame = obs.get("wrist")
+                if isinstance(wrist_frame, np.ndarray):
+                    self._wrist_cam.submit_external_frame(wrist_frame, is_rgb=True)
+                top_frame = obs.get("top")
+                if isinstance(top_frame, np.ndarray):
+                    self._overview_cam.submit_external_frame(top_frame, is_rgb=True)
+
+                now = time.monotonic()
+                if (now - last_servo_push) >= SERVO_POLL_INTERVAL_SEC:
+                    if (now - last_diag_push) >= 0.45:
+                        cached_loads = _safe_sync_read_robot(robot, "Present_Load")
+                        cached_volts = _safe_sync_read_robot(robot, "Present_Voltage")
+                        last_diag_push = now
+                    self._servo_monitor.store.record_sample(
+                        obs,
+                        loads=cached_loads,
+                        voltages=cached_volts,
+                        status="live",
+                    )
+                    last_servo_push = now
+
+                obs_frame = api.build_dataset_frame(dataset_features, obs, prefix=api.OBS_STR)
+                action_values = api.predict_action(
+                    observation=obs_frame,
+                    policy=policy,
+                    device=device,
+                    preprocessor=preprocessor,
+                    postprocessor=postprocessor,
+                    use_amp=use_amp,
+                    task=self.task,
+                    robot_type=robot_type,
+                )
+                robot_action = self._to_robot_action(api, action_values, dataset_features, robot)
+                robot.send_action(robot_action)
+
+                sleep_time = dt - (time.perf_counter() - t0)
+                if sleep_time > 0.0:
+                    api.precise_sleep(sleep_time)
+        except Exception as exc:
+            error_text = str(exc)
         finally:
+            if robot is not None and self.park_on_stop:
+                home_pose = self._get_home_pose()
+                if home_pose:
+                    try:
+                        _smooth_move_robot(robot, home_pose, lambda: False)
+                    except Exception:
+                        pass
+            _disconnect_robot_safe(robot)
+            if hardware_taken:
+                self._leave_hardware_streaming_mode()
             with self._lock:
                 stop_requested = self._stop_requested
-                if self._proc is proc:
-                    self._proc = None
-            self._restore_cameras_after_child()
-            self._servo_monitor.resume_after_inference()
+                if self._worker_thread is threading.current_thread():
+                    self._worker_thread = None
 
         if stop_requested or self._stop_event.is_set():
             return
 
         self._state.freeze_elapsed()
-        if rc == 0:
+        if error_text is None:
             self._state.set_message(
                 f"Попытка {attempt}: {model_name} завершил эпизод — отметьте успех [+] или провал [-]"
             )
         else:
-            last_line = tail_lines[-1] if tail_lines else "нет деталей"
-            self._state.set_message(f"Ошибка lerobot-record (код {rc}): {last_line[:120]}")
+            self._state.set_message(f"Ошибка инференса {model_name}: {error_text[:140]}")
 
-    def stop_episode(self, wait_timeout: float = 3.0) -> bool:
-        """Мягко завершает активный процесс lerobot-record и возвращает камеры."""
+    @staticmethod
+    def _to_robot_action(
+        api: _LeRobotAPI,
+        action_values: Any,
+        dataset_features: dict[str, Any],
+        robot: Any,
+    ) -> dict[str, float]:
+        if isinstance(action_values, dict):
+            return action_values
+        try:
+            mapped = api.make_robot_action(action_values, dataset_features)
+            if isinstance(mapped, dict):
+                return mapped
+        except Exception:
+            pass
+        flat = action_values.reshape(-1)
+        return {key: float(flat[i].item()) for i, key in enumerate(robot.action_features)}
+
+    def move_to_home(self) -> tuple[bool, str]:
+        """Плавно переводит манипулятор в зафиксированную позу HOME."""
+        if not self.robot_port:
+            return False, "Робот в позе HOME (ручной режим)"
+        home_pose = self._get_home_pose()
+        if not home_pose:
+            return False, "Робот в позе HOME (стартовая поза ещё не считана)"
+
+        self.stop_episode()
+        robot: Any = None
+        self._servo_monitor.pause_for_inference(timeout=3.0)
+        try:
+            api = self._get_api()
+            robot_cfg = _build_so_follower_config(
+                api.SOFollowerRobotConfig,
+                port=self.robot_port,
+                robot_id=self.robot_id,
+                num_read_retries=self.num_read_retries,
+                max_relative_target=self.max_relative_target,
+                disable_torque_on_disconnect=True,
+            )
+            robot = api.SOFollower(robot_cfg)
+            robot.connect(calibrate=False)
+            _smooth_move_robot(robot, home_pose, self._stop_event.is_set)
+            obs = robot.get_observation()
+            self._servo_monitor.store.record_sample(obs, status="live")
+            return True, "Робот плавно переведён в позу HOME"
+        except Exception as exc:
+            return False, f"Ошибка перевода в HOME: {str(exc)[:120]}"
+        finally:
+            _disconnect_robot_safe(robot)
+            self._servo_monitor.resume_after_inference()
+
+    def stop_episode(self, wait_timeout: float | None = None) -> bool:
+        """Останавливает активный цикл инференса и ждёт освобождения робота и камер."""
+        if wait_timeout is None:
+            wait_timeout = 8.0 if self.park_on_stop else 4.0
         with self._lock:
-            proc = self._proc
-            watcher = self._watcher_thread
+            worker = self._worker_thread
             self._stop_requested = True
 
-        if proc is None or proc.poll() is not None:
+        if worker is None or not worker.is_alive():
             return False
 
-        try:
-            if sys.platform == "win32":
-                proc.send_signal(signal.CTRL_BREAK_EVENT)
-            else:
-                proc.send_signal(signal.SIGINT)
-            proc.wait(timeout=wait_timeout)
-        except Exception:
-            proc.terminate()
-            try:
-                proc.wait(timeout=1.5)
-            except Exception:
-                proc.kill()
-                proc.wait(timeout=1.0)
-
-        if watcher is not None and watcher.is_alive() and threading.current_thread() is not watcher:
-            watcher.join(timeout=1.5)
+        if threading.current_thread() is not worker:
+            worker.join(timeout=wait_timeout)
         return True
 
 
@@ -913,21 +1385,24 @@ class StandController:
         with self._op_lock:
             if self.runner.is_running():
                 self.runner.stop_episode()
-            return self.state.set_home()
+            _moved, detail = self.runner.move_to_home()
+            self.state.set_home()
+            self.state.set_message(detail)
+            return detail
 
     def stop(self) -> str:
         with self._op_lock:
             stopped_proc = self.runner.stop_episode()
             feedback = self.state.emergency_stop()
             if stopped_proc:
-                feedback = "Экстренная остановка: lerobot-record остановлен, камеры возвращены"
+                feedback = "Экстренная остановка: инференс остановлен, камеры и телеметрия активны"
                 self.state.set_message(feedback)
             return feedback
 
     def set_cameras(self, released: bool | None = None) -> tuple[bool, str]:
         with self._op_lock:
             if self.runner.is_running() and released is not True:
-                return True, "Камеры заняты активным процессом lerobot-record"
+                return True, "Камеры заняты активным циклом инференса"
             is_rel, feedback = self.state.set_cameras_released(released)
             self.wrist_cam.set_released(is_rel)
             self.overview_cam.set_released(is_rel)
@@ -1045,7 +1520,6 @@ def create_app(
             policy_device=DEFAULT_POLICY_DEVICE,
             task=DEFAULT_TASK,
             episode_time=DEFAULT_EPISODE_TIME_SEC,
-            display_data=False,
         )
         active_controller = StandController(state, wrist_cam, overview_cam, noop_runner)
     else:
@@ -1167,7 +1641,7 @@ def _print_console_menu(
     last_feedback: str,
 ) -> None:
     snap = _build_status_snapshot(state, wrist_cam, overview_cam)
-    cam_state = "ОСВОБОЖДЕНЫ (lerobot-record)" if state.cameras_released() else "ЗАХВАЧЕНЫ"
+    cam_state = "ОСВОБОЖДЕНЫ (внешний процесс)" if state.cameras_released() else "ЗАХВАЧЕНЫ"
     robot_info = runner.robot_port if runner.robot_port else "не задан (ручной режим)"
     proc_info = "АКТИВЕН" if runner.is_running() else "ожидание"
     ui_info = f"UI: {_build_ui_url(host, port)}"
@@ -1268,14 +1742,14 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--wrist-cam",
         type=int,
-        default=0,
-        help="Индекс камеры на клешне (по умолчанию 0)",
+        default=int(os.getenv("LEROBOT_WRIST_CAM", str(DEFAULT_WRIST_CAM))),
+        help=f"Индекс камеры на клешне (по умолчанию {DEFAULT_WRIST_CAM})",
     )
     parser.add_argument(
         "--overview-cam",
         type=int,
-        default=1,
-        help="Индекс внешней обзорной камеры (по умолчанию 1)",
+        default=int(os.getenv("LEROBOT_OVERVIEW_CAM", str(DEFAULT_OVERVIEW_CAM))),
+        help=f"Индекс внешней обзорной камеры (по умолчанию {DEFAULT_OVERVIEW_CAM})",
     )
     parser.add_argument(
         "--model",
@@ -1285,7 +1759,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--robot-port",
         default=os.getenv("LEROBOT_PORT", ""),
-        help="COM-порт ведомой руки SO-101, напр. COM3 (если не задан — ручной режим)",
+        help="COM-порт ведомой руки SO-101, напр. COM6 (если не задан — ручной режим)",
     )
     parser.add_argument(
         "--robot-id",
@@ -1310,7 +1784,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--task",
         default=os.getenv("LEROBOT_TASK", DEFAULT_TASK),
-        help="Текстовое описание задачи для lerobot-record",
+        help="Текстовое описание задачи для политики",
     )
     parser.add_argument(
         "--episode-time",
@@ -1322,17 +1796,34 @@ def _parse_args() -> argparse.Namespace:
         "--fps",
         type=int,
         default=int(os.getenv("LEROBOT_FPS", "30")),
-        help="FPS камер для lerobot-record (по умолчанию 30)",
+        help="FPS цикла инференса и камер (по умолчанию 30)",
     )
     parser.add_argument(
-        "--display-data",
+        "--num-read-retries",
+        type=int,
+        default=int(os.getenv("LEROBOT_NUM_READ_RETRIES", str(DEFAULT_NUM_READ_RETRIES))),
+        help=f"Число повторов чтения серв STS3215 (по умолчанию {DEFAULT_NUM_READ_RETRIES})",
+    )
+    parser.add_argument(
+        "--max-relative-target",
+        type=float,
+        default=None,
+        help="Ограничение шага по суставу за 1 тик в градусах (опционально)",
+    )
+    parser.add_argument(
+        "--home-pose",
+        default=os.getenv("LEROBOT_HOME_POSE", ""),
+        help="Поза HOME: 6 углов в градусах через запятую или JSON-объект",
+    )
+    parser.add_argument(
+        "--park-on-stop",
         action="store_true",
-        help="Включить встроенную визуализацию Rerun (--display_data=true)",
+        help="Плавно возвращать руку в позу HOME при завершении/остановке эпизода",
     )
     parser.add_argument(
-        "--lerobot-bin",
-        default=os.getenv("LEROBOT_BIN", ""),
-        help="Явный путь к исполняемому файлу lerobot-record",
+        "--keep-torque-idle",
+        action="store_true",
+        help="Не отключать момент сервоприводов в режиме простоя",
     )
     parser.add_argument(
         "--no-servo-poll",
@@ -1387,6 +1878,12 @@ def main() -> None:
         print(f"Ошибка параметра --model: {exc}")
         sys.exit(2)
 
+    try:
+        home_pose = _parse_home_pose_arg(args.home_pose)
+    except (ValueError, json.JSONDecodeError) as exc:
+        print(f"Ошибка параметра --home-pose: {exc}")
+        sys.exit(2)
+
     wrist_cam = CameraWorker("WRIST CAM", args.wrist_cam, stop_event)
     overview_cam = CameraWorker("OVERVIEW CAM", args.overview_cam, stop_event)
     servo_store = ServoTelemetryStore()
@@ -1397,6 +1894,8 @@ def main() -> None:
         robot_id=args.robot_id,
         mock_servos=args.mock_servos,
         enabled=not args.no_servo_poll,
+        num_read_retries=args.num_read_retries,
+        disable_torque_on_idle=not args.keep_torque_idle,
     )
     runner = PolicyRunner(
         state,
@@ -1414,8 +1913,10 @@ def main() -> None:
         policy_device=args.policy_device,
         task=args.task,
         episode_time=args.episode_time,
-        display_data=args.display_data,
-        lerobot_bin=args.lerobot_bin,
+        num_read_retries=args.num_read_retries,
+        max_relative_target=args.max_relative_target,
+        home_pose=home_pose,
+        park_on_stop=args.park_on_stop,
     )
     controller = StandController(state, wrist_cam, overview_cam, runner)
 
