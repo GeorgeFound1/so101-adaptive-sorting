@@ -10,5 +10,5 @@ set FPS=30
 set DATASET_NAME=so103_tea_bag
 set TASK_DESC=Put the tea bag into the mug
 set HF_ORG=local
-set POLICY_PATH=ridemaur/TeamGeorge-act-extra-total30000
+set POLICY_PATH=ridemaur/TeamGeorge-ACT-30k
 ::set POLICY_PATH=ridemaur/TeamGeorge-smolvla-extra-total17000
